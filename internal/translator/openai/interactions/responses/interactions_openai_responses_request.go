@@ -58,8 +58,11 @@ func ResolvePreviousResponseID(id string) (string, bool) {
 	if trimmed == "" {
 		return "", false
 	}
-	if extID, ok := resolveExternalPreviousResponseID(trimmed); ok && extID != "" {
-		return extID, true
+	if extID, ok := resolveExternalPreviousResponseID(trimmed); ok {
+		extID = strings.TrimSpace(extID)
+		if extID != "" && !isSyntheticResponsesID(extID) {
+			return extID, true
+		}
 	}
 	if !isSyntheticResponsesID(trimmed) {
 		return trimmed, true
