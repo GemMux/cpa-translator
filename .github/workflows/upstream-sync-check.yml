@@ -56,7 +56,7 @@ jobs:
             internal/translator/common
             internal/translator/gemini
             internal/translator/interactions
-            internal/translator/openai
+            internal/translator/openai/interactions
             internal/translator/translator
             internal/translator/init.go
             internal/thinking/provider/gemini
