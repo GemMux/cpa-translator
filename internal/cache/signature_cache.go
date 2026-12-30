@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,7 +34,13 @@ const (
 
 	// CacheCleanupInterval controls how often stale entries are purged
 	CacheCleanupInterval = 10 * time.Minute
+
+	// SignatureCacheMaxEntries bounds the maximum number of local cached
+	// signatures retained per model-group bucket.
+	SignatureCacheMaxEntries = 10240
 )
+
+var signatureCacheMaxEntries = SignatureCacheMaxEntries
 
 // signatureCache stores signatures by credential scope and model group -> textHash -> SignatureEntry
 var signatureCache sync.Map
@@ -99,11 +106,94 @@ var currentSignatureKVClient = func() (signatureKVClient, bool, error) {
 	return homekv.CurrentKVClient()
 }
 
-// groupCache is the inner map type
+type groupCacheEntry struct {
+	key   string
+	entry SignatureEntry
+}
+
+// groupCache is the inner bounded LRU cache for a model group bucket.
 type groupCache struct {
-	mu      sync.RWMutex
-	entries map[string]SignatureEntry
-	deleted bool
+	mu         sync.RWMutex
+	maxEntries int
+	entries    map[string]*list.Element
+	order      *list.List
+	deleted    bool
+}
+
+func newGroupCache(maxEntries int) *groupCache {
+	if maxEntries < 1 {
+		maxEntries = 1
+	}
+	return &groupCache{
+		maxEntries: maxEntries,
+		entries:    make(map[string]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (sc *groupCache) setLocked(key string, entry SignatureEntry) {
+	if elem, ok := sc.entries[key]; ok {
+		elem.Value = groupCacheEntry{key: key, entry: entry}
+		sc.order.MoveToFront(elem)
+		return
+	}
+	elem := sc.order.PushFront(groupCacheEntry{key: key, entry: entry})
+	sc.entries[key] = elem
+	for sc.order.Len() > sc.maxEntries {
+		oldest := sc.order.Back()
+		if oldest == nil {
+			break
+		}
+		evicted := oldest.Value.(groupCacheEntry)
+		delete(sc.entries, evicted.key)
+		sc.order.Remove(oldest)
+	}
+}
+
+func (sc *groupCache) getLocked(key string, now time.Time, ttl time.Duration) (SignatureEntry, bool) {
+	elem, ok := sc.entries[key]
+	if !ok {
+		return SignatureEntry{}, false
+	}
+	item := elem.Value.(groupCacheEntry)
+	if now.Sub(item.entry.Timestamp) > ttl {
+		delete(sc.entries, key)
+		sc.order.Remove(elem)
+		return SignatureEntry{}, false
+	}
+	// Refresh TTL on access (sliding expiration) and promote LRU recency.
+	item.entry.Timestamp = now
+	elem.Value = item
+	sc.order.MoveToFront(elem)
+	return item.entry, true
+}
+
+func (sc *groupCache) deleteLocked(key string) {
+	if elem, ok := sc.entries[key]; ok {
+		delete(sc.entries, key)
+		sc.order.Remove(elem)
+	}
+}
+
+func (sc *groupCache) purgeExpiredLocked(now time.Time, ttl time.Duration) {
+	for elem := sc.order.Front(); elem != nil; {
+		next := elem.Next()
+		item := elem.Value.(groupCacheEntry)
+		if now.Sub(item.entry.Timestamp) > ttl {
+			delete(sc.entries, item.key)
+			sc.order.Remove(elem)
+		}
+		elem = next
+	}
+}
+
+func (sc *groupCache) clearLocked() {
+	clear(sc.entries)
+	sc.order.Init()
+}
+
+func (sc *groupCache) lenLocked() int {
+	return len(sc.entries)
 }
 
 // hashText creates a stable, Unicode-safe key from text content
@@ -120,7 +210,7 @@ func getOrCreateGroupCache(groupKey string) *groupCache {
 	if val, ok := signatureCache.Load(groupKey); ok {
 		return val.(*groupCache)
 	}
-	sc := &groupCache{entries: make(map[string]SignatureEntry)}
+	sc := newGroupCache(signatureCacheMaxEntries)
 	actual, _ := signatureCache.LoadOrStore(groupKey, sc)
 	return actual.(*groupCache)
 }
@@ -144,14 +234,9 @@ func purgeExpiredCaches() {
 		sc := value.(*groupCache)
 		sc.mu.Lock()
 		// Remove expired entries
-		ttl := ThoughtSignatureTTL()
-		for k, entry := range sc.entries {
-			if now.Sub(entry.Timestamp) > ttl {
-				delete(sc.entries, k)
-			}
-		}
+		sc.purgeExpiredLocked(now, ThoughtSignatureTTL())
 		// Remove cache bucket while holding the lock to prevent TOCTOU eviction.
-		if len(sc.entries) == 0 && !sc.deleted {
+		if sc.lenLocked() == 0 && !sc.deleted {
 			sc.deleted = true
 			signatureCache.CompareAndDelete(key, sc)
 		}
@@ -207,10 +292,10 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 			sc.mu.Unlock()
 			continue
 		}
-		sc.entries[textHash] = SignatureEntry{
+		sc.setLocked(textHash, SignatureEntry{
 			Signature: signature,
 			Timestamp: time.Now(),
-		}
+		})
 		sc.mu.Unlock()
 		return true
 	}
@@ -283,27 +368,14 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 	now := time.Now()
 
 	sc.mu.Lock()
-	entry, exists := sc.entries[textHash]
-	if !exists {
-		sc.mu.Unlock()
-		if modelGroup == "gemini" {
-			return "skip_thought_signature_validator", nil
-		}
-		return "", nil
-	}
-	if now.Sub(entry.Timestamp) > ThoughtSignatureTTL() {
-		delete(sc.entries, textHash)
-		sc.mu.Unlock()
-		if modelGroup == "gemini" {
-			return "skip_thought_signature_validator", nil
-		}
-		return "", nil
-	}
-
-	// Refresh TTL on access (sliding expiration).
-	entry.Timestamp = now
-	sc.entries[textHash] = entry
+	entry, exists := sc.getLocked(textHash, now, ThoughtSignatureTTL())
 	sc.mu.Unlock()
+	if !exists {
+		if modelGroup == "gemini" {
+			return "skip_thought_signature_validator", nil
+		}
+		return "", nil
+	}
 
 	return entry.Signature, nil
 }
@@ -311,20 +383,30 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 // ClearSignatureCache clears signature cache for a specific model group or all groups.
 func ClearSignatureCache(modelName string) {
 	if modelName == "" {
-		signatureCache.Range(func(key, _ any) bool {
-			signatureCache.Delete(key)
+		signatureCache.Range(func(key, value any) bool {
+			clearGroupCache(key, value.(*groupCache))
 			return true
 		})
 		return
 	}
 	groupKey := GetModelGroup(modelName)
-	signatureCache.Range(func(key, _ any) bool {
+	signatureCache.Range(func(key, value any) bool {
 		cacheKey, ok := key.(string)
 		if ok && (cacheKey == groupKey || strings.HasSuffix(cacheKey, "\x00"+groupKey)) {
-			signatureCache.Delete(key)
+			clearGroupCache(key, value.(*groupCache))
 		}
 		return true
 	})
+}
+
+func clearGroupCache(key any, sc *groupCache) {
+	sc.mu.Lock()
+	sc.clearLocked()
+	if !sc.deleted {
+		sc.deleted = true
+		signatureCache.CompareAndDelete(key, sc)
+	}
+	sc.mu.Unlock()
 }
 
 // DeleteCachedSignatureRequired removes one exact cached signature.
@@ -351,8 +433,8 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string) 
 	}
 	sc := val.(*groupCache)
 	sc.mu.Lock()
-	delete(sc.entries, textHash)
-	if len(sc.entries) == 0 && !sc.deleted {
+	sc.deleteLocked(textHash)
+	if sc.lenLocked() == 0 && !sc.deleted {
 		sc.deleted = true
 		signatureCache.CompareAndDelete(groupKey, sc)
 	}

@@ -688,3 +688,101 @@ func TestGetModelGroup_NamespacedParityWithSignatureProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestClearSignatureCache_ClearsScopedAndUnscopedKeysForModelGroup(t *testing.T) {
+	useFakeSignatureKVClient(t, newFakeSignatureKVClient(), false, nil)
+	ClearSignatureCache("")
+	t.Cleanup(func() { ClearSignatureCache("") })
+
+	claudeSig := "claudeSig1234567890123456789012345678901234567890123456"
+	geminiSig := "geminiSig1234567890123456789012345678901234567890123456"
+	scopedCtx := WithSignatureCacheScope(context.Background(), "account-a")
+
+	CacheSignature(testModelName, "unscoped-claude", claudeSig)
+	if !CacheSignatureBestEffort(scopedCtx, testModelName, "scoped-claude", claudeSig) {
+		t.Fatal("failed to cache scoped claude signature")
+	}
+	if !CacheSignatureBestEffort(scopedCtx, "gemini-2.5-pro", "scoped-gemini", geminiSig) {
+		t.Fatal("failed to cache scoped gemini signature")
+	}
+
+	ClearSignatureCache(testModelName)
+
+	if got := GetCachedSignature(testModelName, "unscoped-claude"); got != "" {
+		t.Fatalf("unscoped claude signature = %q, want empty after ClearSignatureCache", got)
+	}
+	if got, errGet := GetCachedSignatureRequired(scopedCtx, testModelName, "scoped-claude"); errGet != nil || got != "" {
+		t.Fatalf("scoped claude signature = %q, %v; want empty after ClearSignatureCache", got, errGet)
+	}
+	if got, errGet := GetCachedSignatureRequired(scopedCtx, "gemini-2.5-pro", "scoped-gemini"); errGet != nil || got != geminiSig {
+		t.Fatalf("scoped gemini signature = %q, %v; want %q preserved", got, errGet, geminiSig)
+	}
+}
+
+func TestSignatureCacheLocalLRUEvictionCap(t *testing.T) {
+	useFakeSignatureKVClient(t, newFakeSignatureKVClient(), false, nil)
+	previousMax := signatureCacheMaxEntries
+	signatureCacheMaxEntries = 3
+	ClearSignatureCache("")
+	t.Cleanup(func() {
+		signatureCacheMaxEntries = previousMax
+		ClearSignatureCache("")
+	})
+
+	sig1 := "signature1_1234567890123456789012345678901234567890123456"
+	sig2 := "signature2_1234567890123456789012345678901234567890123456"
+	sig3 := "signature3_1234567890123456789012345678901234567890123456"
+	sig4 := "signature4_1234567890123456789012345678901234567890123456"
+	sig3Updated := "signature3U1234567890123456789012345678901234567890123456"
+
+	CacheSignature(testModelName, "text-1", sig1)
+	CacheSignature(testModelName, "text-2", sig2)
+	CacheSignature(testModelName, "text-3", sig3)
+
+	// Access text-1 so text-2 becomes the least recently used entry.
+	if got := GetCachedSignature(testModelName, "text-1"); got != sig1 {
+		t.Fatalf("GetCachedSignature(text-1) = %q, want %q", got, sig1)
+	}
+
+	// Overwriting text-3 at capacity should update it without evicting other entries.
+	CacheSignature(testModelName, "text-3", sig3Updated)
+	if got := GetCachedSignature(testModelName, "text-3"); got != sig3Updated {
+		t.Fatalf("GetCachedSignature(text-3) = %q, want %q", got, sig3Updated)
+	}
+	if got := GetCachedSignature(testModelName, "text-2"); got != sig2 {
+		t.Fatalf("GetCachedSignature(text-2) = %q, want %q before overflow", got, sig2)
+	}
+	// Re-touch text-1 so order from MRU to LRU is: text-1, text-2, text-3.
+	if got := GetCachedSignature(testModelName, "text-1"); got != sig1 {
+		t.Fatalf("GetCachedSignature(text-1) = %q, want %q", got, sig1)
+	}
+
+	// Inserting text-4 exceeds capacity (3) and must evict LRU entry (text-3).
+	CacheSignature(testModelName, "text-4", sig4)
+
+	val, ok := signatureCache.Load(GetModelGroup(testModelName))
+	if !ok {
+		t.Fatal("expected cache bucket to exist")
+	}
+	sc := val.(*groupCache)
+	sc.mu.Lock()
+	gotLen := sc.lenLocked()
+	gotOrderLen := sc.order.Len()
+	sc.mu.Unlock()
+	if gotLen != 3 || gotOrderLen != 3 {
+		t.Fatalf("bucket len/orderLen = %d/%d, want 3/3", gotLen, gotOrderLen)
+	}
+
+	if got := GetCachedSignature(testModelName, "text-3"); got != "" {
+		t.Fatalf("GetCachedSignature(text-3) = %q, want empty after LRU eviction", got)
+	}
+	if got := GetCachedSignature(testModelName, "text-1"); got != sig1 {
+		t.Fatalf("GetCachedSignature(text-1) = %q, want %q", got, sig1)
+	}
+	if got := GetCachedSignature(testModelName, "text-2"); got != sig2 {
+		t.Fatalf("GetCachedSignature(text-2) = %q, want %q", got, sig2)
+	}
+	if got := GetCachedSignature(testModelName, "text-4"); got != sig4 {
+		t.Fatalf("GetCachedSignature(text-4) = %q, want %q", got, sig4)
+	}
+}
