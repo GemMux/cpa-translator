@@ -1000,6 +1000,9 @@ func TestV8SecretHashPreservesSourceReferences(t *testing.T) {
 
 func TestV8ExampleDocumentsSessionAffinityCompactionGuidance(t *testing.T) {
 	example, errRead := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if os.IsNotExist(errRead) {
+		t.Skip("config.example.yaml is omitted in slim cpa-translator library fork")
+	}
 	if errRead != nil {
 		t.Fatal(errRead)
 	}

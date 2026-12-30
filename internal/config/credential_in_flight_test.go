@@ -73,6 +73,9 @@ func assertOptionalConfigFallback(t *testing.T, cfg *Config) {
 
 func TestCredentialInFlightConfigContractFixture(t *testing.T) {
 	raw, errRead := os.ReadFile(filepath.Join("..", "home", "testdata", "credential_in_flight_contract.json"))
+	if os.IsNotExist(errRead) {
+		t.Skip("internal/home testdata is omitted in slim cpa-translator library fork")
+	}
 	if errRead != nil {
 		t.Fatal(errRead)
 	}
@@ -93,6 +96,9 @@ func TestCredentialInFlightConfigContractFixture(t *testing.T) {
 
 func TestCredentialInFlightConfigFixtureRejectsInvalidJSON(t *testing.T) {
 	raw, errRead := os.ReadFile(filepath.Join("..", "home", "testdata", "credential_in_flight_contract.json"))
+	if os.IsNotExist(errRead) {
+		t.Skip("internal/home testdata is omitted in slim cpa-translator library fork")
+	}
 	if errRead != nil {
 		t.Fatal(errRead)
 	}
