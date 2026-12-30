@@ -136,7 +136,7 @@ jobs:
 
       - name: Upload sync report artifact
         if: steps.diff.outputs.has_updates == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: upstream-sync-report-${{ steps.diff.outputs.base_short }}-${{ steps.diff.outputs.latest_short }}
           path: upstream_sync_issue.md
