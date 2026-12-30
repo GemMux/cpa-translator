@@ -55,10 +55,11 @@ jobs:
           RETAINED_PATHS=(
             internal/translator/common
             internal/translator/gemini
-            internal/translator/interactions
+            internal/translator/interactions/claude
             internal/translator/openai/interactions
             internal/translator/translator
             internal/translator/init.go
+            ':(glob)internal/thinking/*.go'
             internal/thinking/provider/gemini
             internal/thinking/provider/interactions
             internal/signature
@@ -126,16 +127,40 @@ jobs:
             echo "latest_short=${LATEST_SHORT}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Write sync report to job summary
+        if: steps.diff.outputs.has_updates == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat upstream_sync_issue.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload sync report artifact
+        if: steps.diff.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-sync-report-${{ steps.diff.outputs.base_short }}-${{ steps.diff.outputs.latest_short }}
+          path: upstream_sync_issue.md
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Create or update tracking issue
         if: steps.diff.outputs.has_updates == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          COUNT: ${{ steps.diff.outputs.count }}
           BASE_SHORT: ${{ steps.diff.outputs.base_short }}
           LATEST_SHA: ${{ steps.diff.outputs.latest_sha }}
           LATEST_SHORT: ${{ steps.diff.outputs.latest_short }}
         shell: bash
         run: |
           set -euo pipefail
+
+          HAS_ISSUES="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [[ "${HAS_ISSUES}" != "true" ]]; then
+            echo "GitHub Issues are disabled for ${GITHUB_REPOSITORY} (has_issues=${HAS_ISSUES}); skipping issue creation/update."
+            echo "::warning title=Upstream Translator Updates Pending::Detected ${COUNT} upstream commit(s) (${BASE_SHORT}..${LATEST_SHORT}) touching retained paths. GitHub Issues are disabled for ${GITHUB_REPOSITORY}; review the Actions job summary or downloaded upstream_sync_issue.md artifact."
+            exit 0
+          fi
 
           TITLE="[upstream-sync] CLIProxyAPI translator updates (${BASE_SHORT}..${LATEST_SHORT})"
           EXISTING_NUM="$(gh issue list --state open --search "[upstream-sync] in:title" --json number,body --jq '.[0].number // empty')"
