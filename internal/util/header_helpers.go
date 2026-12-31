@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-
-	"github.com/gin-gonic/gin"
 )
 
 type sessionIDContextKey struct{}
@@ -44,19 +42,10 @@ func HasExplicitSessionID(ctx context.Context) bool {
 var SessionIDResolver func(ctx context.Context, clientHeaders http.Header) string
 
 // ResolveClientHeaders returns the client request headers from the provided slice
-// or falls back to the Gin request headers in r.Context() when available.
-func ResolveClientHeaders(r *http.Request, clientHeaders ...http.Header) http.Header {
+// when available.
+func ResolveClientHeaders(_ *http.Request, clientHeaders ...http.Header) http.Header {
 	if len(clientHeaders) > 0 && clientHeaders[0] != nil {
 		return clientHeaders[0]
-	}
-	if r != nil && r.Context() != nil {
-		ctx := r.Context()
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			return ginCtx.Request.Header
-		}
-		if ginCtx, ok := ctx.(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			return ginCtx.Request.Header
-		}
 	}
 	return nil
 }
@@ -88,27 +77,6 @@ func resolveCPASessionID(ctx context.Context, clientHeaders http.Header) string 
 		}
 		if HasExplicitSessionID(ctx) {
 			return ""
-		}
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if id := SessionIDFromContext(ginCtx.Request.Context()); id != "" {
-				return id
-			}
-			if HasExplicitSessionID(ginCtx.Request.Context()) {
-				return ""
-			}
-			if clientHeaders == nil {
-				clientHeaders = ginCtx.Request.Header
-			}
-		} else if ginCtx, ok := ctx.(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if id := SessionIDFromContext(ginCtx.Request.Context()); id != "" {
-				return id
-			}
-			if HasExplicitSessionID(ginCtx.Request.Context()) {
-				return ""
-			}
-			if clientHeaders == nil {
-				clientHeaders = ginCtx.Request.Header
-			}
 		}
 	}
 	if SessionIDResolver != nil {

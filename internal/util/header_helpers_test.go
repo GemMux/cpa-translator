@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
 
 func TestApplyCustomHeadersFromAttrs_StaticHeaders(t *testing.T) {
@@ -90,28 +88,6 @@ func TestApplyCustomHeadersFromAttrs_MagicVariable(t *testing.T) {
 		}
 		if got := req.Header.Get("Static-Header"); got != "static-123" {
 			t.Errorf("Static-Header = %q, want %q", got, "static-123")
-		}
-	})
-
-	t.Run("fallback to gin context in request context", func(t *testing.T) {
-		gin.SetMode(gin.TestMode)
-		w := httptest.NewRecorder()
-		ginCtx, _ := gin.CreateTestContext(w)
-		ginReq := httptest.NewRequest(http.MethodPost, "/", nil)
-		ginReq.Header.Set("ABC", "from-gin-ctx-123")
-		ginCtx.Request = ginReq
-
-		req := httptest.NewRequest(http.MethodPost, "https://api.example.com", nil)
-		req = req.WithContext(ginCtx)
-
-		attrs := map[string]string{
-			"header:X-Claude-Code-Session-Id": "$ABC",
-		}
-
-		ApplyCustomHeadersFromAttrs(req, attrs)
-
-		if got := req.Header.Get("X-Claude-Code-Session-Id"); got != "from-gin-ctx-123" {
-			t.Errorf("X-Claude-Code-Session-Id = %q, want %q", got, "from-gin-ctx-123")
 		}
 	})
 
