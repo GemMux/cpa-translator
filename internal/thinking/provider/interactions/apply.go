@@ -26,6 +26,9 @@ func init() {
 
 // Apply writes thinking configuration using native Interactions generation_config fields.
 func (a *Applier) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) ([]byte, error) {
+	if !thinking.IsUserDefinedModel(modelInfo) && modelInfo.Thinking == nil {
+		return body, nil
+	}
 	if config.Mode != thinking.ModeBudget && config.Mode != thinking.ModeLevel && config.Mode != thinking.ModeNone && config.Mode != thinking.ModeAuto {
 		return body, nil
 	}
@@ -42,6 +45,9 @@ func (a *Applier) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *
 // ApplyDoc writes thinking configuration onto doc in place.
 func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) error {
 	if doc == nil {
+		return nil
+	}
+	if !thinking.IsUserDefinedModel(modelInfo) && modelInfo.Thinking == nil {
 		return nil
 	}
 	if config.Mode != thinking.ModeBudget && config.Mode != thinking.ModeLevel && config.Mode != thinking.ModeNone && config.Mode != thinking.ModeAuto {
@@ -88,8 +94,12 @@ func applyInteractionsLevelDoc(doc *ojson.Doc, level string, modelInfo *registry
 }
 
 func applyInteractionsNoneDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
-	if config.Level != "" {
-		applyInteractionsLevelDoc(doc, string(config.Level), modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+	level := strings.ToLower(strings.TrimSpace(string(config.Level)))
+	if level == string(thinking.LevelNone) {
+		return
+	}
+	if level != "" {
+		applyInteractionsLevelDoc(doc, level, modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 		return
 	}
 	if config.Budget > 0 {
@@ -98,7 +108,20 @@ func applyInteractionsNoneDoc(doc *ojson.Doc, config thinking.ThinkingConfig, mo
 	}
 }
 
+var interactionsIgnoredContainerKeys = map[string]struct{}{
+	"thinkinglevel":     {},
+	"thinkingbudget":    {},
+	"thinkingsummaries": {},
+	"thinkingconfig":    {},
+}
+
 func stripInteractionsThinkingFieldsDoc(doc *ojson.Doc) {
+	thinking.NormalizeGoogleGenerationContainerDoc(
+		doc,
+		"generation_config",
+		"generationConfig",
+		interactionsIgnoredContainerKeys,
+	)
 	for _, path := range []string{
 		"generation_config.thinking_level",
 		"generation_config.thinkingLevel",
@@ -110,26 +133,6 @@ func stripInteractionsThinkingFieldsDoc(doc *ojson.Doc) {
 		"generation_config.thinkingConfig",
 	} {
 		_ = util.DeleteJSONDocIfExists(doc, path)
-	}
-	deletedCamelGenConfig := false
-	for _, path := range []string{
-		"generationConfig.thinkingLevel",
-		"generationConfig.thinking_level",
-		"generationConfig.thinkingBudget",
-		"generationConfig.thinking_budget",
-		"generationConfig.thinkingSummaries",
-		"generationConfig.thinking_summaries",
-		"generationConfig.thinkingConfig",
-		"generationConfig.thinking_config",
-	} {
-		if doc.Get(path).Exists() && util.DeleteJSONDocIfExists(doc, path) == nil {
-			deletedCamelGenConfig = true
-		}
-	}
-	if deletedCamelGenConfig {
-		if gc := doc.Get("generationConfig"); gc.Exists() && gc.IsObject() && len(gc.Map()) == 0 {
-			_ = util.DeleteJSONDocIfExists(doc, "generationConfig")
-		}
 	}
 }
 
@@ -194,11 +197,17 @@ func normalizeInteractionsLevel(level string, modelInfo *registry.ModelInfo) str
 	}
 	if modelInfo != nil && modelInfo.Thinking != nil && len(modelInfo.Thinking.Levels) > 0 {
 		for _, candidate := range modelInfo.Thinking.Levels {
-			if strings.EqualFold(candidate, level) {
-				return strings.ToLower(candidate)
+			if strings.EqualFold(strings.TrimSpace(candidate), level) {
+				return strings.ToLower(strings.TrimSpace(candidate))
 			}
 		}
-		return strings.ToLower(modelInfo.Thinking.Levels[len(modelInfo.Thinking.Levels)-1])
+		clamped := strings.ToLower(strings.TrimSpace(string(thinking.ClampLevel(thinking.ThinkingLevel(level), modelInfo, "interactions"))))
+		for _, candidate := range modelInfo.Thinking.Levels {
+			if strings.EqualFold(strings.TrimSpace(candidate), clamped) {
+				return strings.ToLower(strings.TrimSpace(candidate))
+			}
+		}
+		return ""
 	}
 	switch level {
 	case string(thinking.LevelMax), string(thinking.LevelXHigh):

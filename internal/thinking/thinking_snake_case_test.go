@@ -308,11 +308,11 @@ func TestInteractionsApplyDoc_CamelCaseGenerationConfigContainers(t *testing.T) 
 		if got := ojson.GetBytes(out, "generation_config.thinking_summaries").String(); got != "auto" {
 			t.Fatalf("generation_config.thinking_summaries = %q, want auto; body=%s", got, out)
 		}
-		if ojson.GetBytes(out, "generationConfig.thinking_config").Exists() {
-			t.Fatalf("expected generationConfig.thinking_config to be deleted; body=%s", out)
+		if ojson.GetBytes(out, "generationConfig").Exists() {
+			t.Fatalf("expected generationConfig to be merged and deleted; body=%s", out)
 		}
-		if !ojson.GetBytes(out, "generationConfig.temperature").Exists() {
-			t.Fatalf("expected generationConfig.temperature to be preserved; body=%s", out)
+		if temp := ojson.GetBytes(out, "generation_config.temperature"); temp.Type != ojson.Number || temp.Float() != 0.2 {
+			t.Fatalf("expected generation_config.temperature = 0.2 to be preserved; body=%s", out)
 		}
 	})
 
