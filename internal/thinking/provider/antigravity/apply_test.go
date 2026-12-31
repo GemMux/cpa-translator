@@ -672,3 +672,72 @@ func TestApplierMergesGenerationConfigAliasWhenCanonicalNonObject(t *testing.T) 
 		})
 	}
 }
+
+func TestApplier_AliasedGenerationConfigLiteralKeyEscaping(t *testing.T) {
+	applier := thinking.GetProviderApplier("antigravity")
+	if applier == nil {
+		t.Fatal("antigravity provider applier is not registered")
+	}
+
+	body := []byte(`{
+		"request": {
+			"generationConfig": {
+				"maxOutputTokens": 4096,
+				"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 2048}
+			},
+			"generation_config": {
+				":maxOutputTokens": 99999,
+				":thinkingBudget": 88888,
+				"max_output_tokens": 3000,
+				"a|b": "pipe",
+				"a#b": "hash",
+				"a@b": "at",
+				"[bracket]": "bracket",
+				"{brace}": "brace",
+				"!bang": "bang"
+			}
+		}
+	}`)
+
+	out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 2048}, claudeSonnet46AntigravityModel())
+	if errApply != nil {
+		t.Fatalf("Apply() error = %v", errApply)
+	}
+	if ojson.GetBytes(out, "request.generation_config").Exists() {
+		t.Fatalf("expected request.generation_config to be deleted; body=%s", out)
+	}
+
+	// Stricter max_output_tokens (3000 < 4096) applies, while :maxOutputTokens (99999) does not overwrite it.
+	if got := ojson.GetBytes(out, "request.generationConfig.maxOutputTokens").Int(); got != 3000 {
+		t.Fatalf("maxOutputTokens = %d, want 3000; body=%s", got, out)
+	}
+	if got := ojson.GetBytes(out, "request.generationConfig.thinkingConfig.thinkingBudget").Int(); got != 2048 {
+		t.Fatalf("thinkingBudget = %d, want 2048; body=%s", got, out)
+	}
+
+	gc := ojson.GetBytes(out, "request.generationConfig")
+	wantLiteral := map[string]string{
+		":maxOutputTokens": "99999",
+		":thinkingBudget":  "88888",
+		"a|b":              "pipe",
+		"a#b":              "hash",
+		"a@b":              "at",
+		"[bracket]":        "bracket",
+		"{brace}":          "brace",
+		"!bang":            "bang",
+	}
+	gotMap := gc.Map()
+	for key, want := range wantLiteral {
+		val, ok := gotMap[key]
+		if !ok {
+			t.Errorf("literal key %q missing from request.generationConfig; body=%s", key, out)
+			continue
+		}
+		if val.String() != want {
+			t.Errorf("literal key %q = %q, want %q; body=%s", key, val.String(), want, out)
+		}
+	}
+	if _, exists := gotMap["thinkingBudget"]; exists {
+		t.Errorf("crafted :thinkingBudget leaked as canonical thinkingBudget; body=%s", out)
+	}
+}

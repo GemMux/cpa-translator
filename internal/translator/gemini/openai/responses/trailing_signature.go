@@ -1,20 +1,44 @@
 package responses
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gemmux/cpa-translator/internal/cache"
+	homekv "github.com/gemmux/cpa-translator/internal/home"
 	"github.com/gemmux/cpa-translator/internal/thinking"
 	"github.com/gemmux/cpa-translator/internal/util"
 )
 
+func geminiResponsesTextSignatureSessionKey(ctx context.Context, messageID string) (string, bool) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return "", false
+	}
+	scope, scopeBound := cache.SignatureCacheScope(ctx)
+	if scopeBound && scope == "" {
+		return "", false
+	}
+	if scope != "" {
+		return "gemini-responses-text:" + homekv.HashKeyPart(scope) + ":" + messageID, true
+	}
+	return "gemini-responses-text:" + messageID, true
+}
+
 // Keep text signature carriers off the client-visible reasoning timeline. The
 // existing replay cache bounds their lifetime and size and supports Home storage.
-func cacheGeminiResponsesTextSignatures(modelName, messageID, text string, signatures []string) bool {
-	if messageID == "" || text == "" {
+func cacheGeminiResponsesTextSignatures(ctx context.Context, modelName, messageID, text string, signatures []string) bool {
+	if text == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionKey, ok := geminiResponsesTextSignatureSessionKey(ctx, messageID)
+	if !ok {
 		return false
 	}
 	textHash := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
@@ -28,10 +52,13 @@ func cacheGeminiResponsesTextSignatures(modelName, messageID, text string, signa
 		_ = itemDoc.Set("targetHash", textHash)
 		items = append(items, itemDoc.Bytes())
 	}
-	return cache.CacheAntigravityReasoningReplayItems(thinking.ParseSuffix(modelName).ModelName, "gemini-responses-text:"+messageID, items)
+	return cache.CacheAntigravityReasoningReplayItemsBestEffort(ctx, thinking.ParseSuffix(modelName).ModelName, sessionKey, items)
 }
 
-func restoreGeminiResponsesTextSignatures(modelName string, items []ojson.Result) []ojson.Result {
+func restoreGeminiResponsesTextSignatures(ctx context.Context, modelName string, items []ojson.Result) []ojson.Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var restored []ojson.Result
 	skip := make(map[int]bool)
 	for index, item := range items {
@@ -44,8 +71,12 @@ func restoreGeminiResponsesTextSignatures(modelName string, items []ojson.Result
 		if !ok || messageID == "" {
 			continue
 		}
-		cached, found := cache.GetAntigravityReasoningReplayItems(thinking.ParseSuffix(modelName).ModelName, "gemini-responses-text:"+messageID)
-		if !found {
+		sessionKey, okKey := geminiResponsesTextSignatureSessionKey(ctx, messageID)
+		if !okKey {
+			continue
+		}
+		cached, found, errGet := cache.PeekAntigravityReasoningReplayItemsRequired(ctx, thinking.ParseSuffix(modelName).ModelName, sessionKey)
+		if errGet != nil || !found {
 			continue
 		}
 		// Replay the cached prefix in its original order, then retain uncached

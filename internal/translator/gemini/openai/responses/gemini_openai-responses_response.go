@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
 	geminicommon "github.com/gemmux/cpa-translator/internal/translator/gemini/common"
 	"github.com/gemmux/cpa-translator/internal/util"
@@ -268,8 +269,10 @@ type geminiStreamBufferedPart struct {
 	Text      string
 }
 
-// responseIDCounter provides a process-wide unique counter for synthesized response identifiers.
-var responseIDCounter uint64
+// newFallbackResponseID generates an unguessable CSPRNG UUID-backed response identifier.
+func newFallbackResponseID() string {
+	return "resp_" + uuid.NewString()
+}
 
 // funcCallIDCounter provides a process-wide unique counter for function call identifiers.
 var funcCallIDCounter uint64
@@ -602,7 +605,7 @@ func determineWebSearchStreamMode(modelName, requestModelName string, originalRe
 }
 
 // ConvertGeminiResponseToOpenAIResponses converts Gemini SSE chunks into OpenAI Responses SSE events.
-func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
+func ConvertGeminiResponseToOpenAIResponses(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
 		reqJSON := bytes.Clone(pickRequestJSON(originalRequestRawJSON, requestRawJSON))
 		*param = &geminiToResponsesState{
@@ -1086,7 +1089,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 			// Keep failed writes in the prefix so a later successful write cannot
 			// move a newer signature ahead of an earlier fallback carrier.
 			st.HiddenTextSignatures[st.CurrentMsgID] = signatures
-			if cacheGeminiResponsesTextSignatures(modelName, st.CurrentMsgID, st.ItemTextBuf.String(), signatures) {
+			if cacheGeminiResponsesTextSignatures(ctx, modelName, st.CurrentMsgID, st.ItemTextBuf.String(), signatures) {
 				st.SeenReasoningSignatures[signature] = true
 				return
 			}
@@ -1105,7 +1108,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	if !st.Started {
 		st.ResponseID = strings.Clone(root.Get("responseId").String())
 		if st.ResponseID == "" {
-			st.ResponseID = fmt.Sprintf("resp_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&responseIDCounter, 1))
+			st.ResponseID = newFallbackResponseID()
 		}
 		if !strings.HasPrefix(st.ResponseID, "resp_") {
 			st.ResponseID = fmt.Sprintf("resp_%s", st.ResponseID)
@@ -2319,7 +2322,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 	// id: prefer provider responseId, otherwise synthesize
 	id := root.Get("responseId").String()
 	if id == "" {
-		id = fmt.Sprintf("resp_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&responseIDCounter, 1))
+		id = newFallbackResponseID()
 	}
 	// Normalize to response-style id (prefix resp_ if missing)
 	if !strings.HasPrefix(id, "resp_") {
