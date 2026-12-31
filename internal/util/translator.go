@@ -46,12 +46,9 @@ func walk(value ojson.Result, path, field string, paths *[]string, schemaAware b
 		// For JSON objects and arrays, iterate through each child
 		value.ForEach(func(key, val ojson.Result) bool {
 			var childPath string
-			// Escape special characters for gjson/sjson path syntax
-			// . -> \.
-			// * -> \*
-			// ? -> \?
+			// Escape special characters for ojson path syntax.
 			keyStr := key.String()
-			safeKey := escapeGJSONPathKey(keyStr)
+			safeKey := escapeOJSONSetPathKey(keyStr)
 
 			if path == "" {
 				childPath = safeKey
@@ -1193,7 +1190,7 @@ func cleanClaudeToolObject(argsJSON string, schemas []ojson.Result, root ojson.R
 	cleaned := argsJSON
 	for _, key := range keys {
 		propertySchemas := merged.properties[key]
-		childPath := joinPath(path, escapeGJSONPathKey(key))
+		childPath := joinPath(path, escapeOJSONSetPathKey(key))
 		child := ojson.Get(cleaned, childPath)
 		if !child.Exists() {
 			continue
@@ -1550,7 +1547,7 @@ func cleanClaudeToolArgumentsByTranslatedSchema(argsJSON string, translatedSchem
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			childPath := joinPath(path, escapeGJSONPathKey(key))
+			childPath := joinPath(path, escapeOJSONSetPathKey(key))
 			child := ojson.Get(cleaned, childPath)
 			if !child.Exists() {
 				continue
