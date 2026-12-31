@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -142,7 +143,8 @@ func convertInteractionsEventToGemini(modelName string, rawJSON []byte, st *inte
 		st.ID = strings.Clone(firstNonEmptyInteractionString(st.ID, interaction.Get("id").String()))
 		st.Model = strings.Clone(firstNonEmptyInteractionString(st.Model, interaction.Get("model").String(), modelName))
 		st.ServiceTier = strings.Clone(firstNonEmptyInteractionString(st.ServiceTier, interaction.Get("service_tier").String()))
-		chunk := buildInteractionsGeminiChunk(st, modelName, nil, mapInteractionsFinishReasonToGemini(root, interaction), translatorcommon.InteractionsUsage(root), true)
+		pendingParts := st.flushPendingFunctionStepParts()
+		chunk := buildInteractionsGeminiChunk(st, modelName, pendingParts, mapInteractionsFinishReasonToGemini(root, interaction), translatorcommon.InteractionsUsage(root), true)
 		return [][]byte{chunk}
 	case "response.failed", "interaction.failed":
 		errNode := root.Get("error")
@@ -358,6 +360,31 @@ func (st *interactionsToGeminiStreamState) closeFunctionArguments(index int) {
 	st.FunctionArguments[index] = nil
 }
 
+func (st *interactionsToGeminiStreamState) flushPendingFunctionStepParts() [][]byte {
+	if len(st.PendingFunctionSteps) == 0 {
+		return nil
+	}
+	if st.FunctionArguments == nil {
+		st.FunctionArguments = make(map[int]*interactionsGeminiArguments)
+	}
+	indices := make([]int, 0, len(st.PendingFunctionSteps))
+	for index := range st.PendingFunctionSteps {
+		indices = append(indices, index)
+	}
+	slices.Sort(indices)
+	parts := make([][]byte, 0, len(indices))
+	for _, index := range indices {
+		step := st.PendingFunctionSteps[index]
+		delete(st.PendingFunctionSteps, index)
+		if _, tracked := st.FunctionArguments[index]; tracked {
+			continue
+		}
+		st.FunctionArguments[index] = nil
+		parts = append(parts, interactionsFunctionCallStepToGeminiPart(ojson.Parse(step)))
+	}
+	return parts
+}
+
 func emitInteractionsGeminiFunctionCall(modelName string, index int, st *interactionsToGeminiStreamState) []byte {
 	arguments := st.FunctionArguments[index]
 	name := st.StepNames[index]
@@ -510,7 +537,7 @@ func setGeminiUsageMetadataFromInteractionsUsageDoc(outDoc *ojson.Doc, usage ojs
 		return
 	}
 	inputTokens, hasInputTokens := interactionsUsageInt(usage, "input_tokens", "total_input_tokens")
-	outputTokens, hasOutputTokens := interactionsUsageInt(usage, "output_tokens", "total_output_tokens")
+	inclusiveOutputTokens, hasOutputTokens := translatorcommon.InteractionsOutputTokens(usage)
 	thoughtTokens, hasThoughtTokens := interactionsUsageInt(usage, "reasoning_tokens", "total_thought_tokens")
 	totalTokens, hasTotalTokens := interactionsUsageInt(usage, "total_tokens")
 	if hasInputTokens {
@@ -518,12 +545,20 @@ func setGeminiUsageMetadataFromInteractionsUsageDoc(outDoc *ojson.Doc, usage ojs
 		_ = outDoc.SetRaw("usageMetadata.promptTokensDetails", fmt.Sprintf(`[{"modality":"TEXT","tokenCount":%d}]`, inputTokens))
 	}
 	if hasOutputTokens {
-		_ = outDoc.Set("usageMetadata.candidatesTokenCount", outputTokens)
+		candidatesTokens := inclusiveOutputTokens
+		if hasThoughtTokens && thoughtTokens > 0 {
+			if candidatesTokens > thoughtTokens {
+				candidatesTokens -= thoughtTokens
+			} else {
+				candidatesTokens = 0
+			}
+		}
+		_ = outDoc.Set("usageMetadata.candidatesTokenCount", candidatesTokens)
 	}
 	if hasTotalTokens {
 		_ = outDoc.Set("usageMetadata.totalTokenCount", totalTokens)
 	} else if hasInputTokens || hasOutputTokens || hasThoughtTokens {
-		_ = outDoc.Set("usageMetadata.totalTokenCount", inputTokens+outputTokens+thoughtTokens)
+		_ = outDoc.Set("usageMetadata.totalTokenCount", inputTokens+inclusiveOutputTokens)
 	}
 	if hasThoughtTokens {
 		_ = outDoc.Set("usageMetadata.thoughtsTokenCount", thoughtTokens)
