@@ -87,7 +87,7 @@ func NormalizeGoogleGenerationContainerDoc(
 				mergeFailed = true
 				return true
 			}
-			if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+			if errSet := doc.SetRaw(canonical+"."+util.EscapeOJSONSetPathKey(key.String()), value.Raw); errSet != nil {
 				mergeFailed = true
 				return true
 			}

@@ -250,13 +250,13 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 					mergeFailed = true
 					return true
 				}
-				if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+				if errSet := doc.SetRaw(canonical+"."+util.EscapeOJSONSetPathKey(key.String()), value.Raw); errSet != nil {
 					mergeFailed = true
 					return true
 				}
 				seen[normalized] = key.String()
 			} else if normalized == "maxoutputtokens" {
-				path := canonical + "." + ojson.Escape(existing)
+				path := canonical + "." + util.EscapeOJSONSetPathKey(existing)
 				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
 					if errSet := doc.SetRaw(path, value.Raw); errSet != nil {
 						mergeFailed = true

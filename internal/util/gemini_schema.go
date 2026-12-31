@@ -13,8 +13,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-var gjsonPathKeyReplacer = strings.NewReplacer("\\", "\\\\", ".", "\\.", "*", "\\*", "?", "\\?")
-
 const placeholderReasonDescription = "Brief explanation of why you are calling this tool"
 
 // Pass a single JSON schema to the functions below — never a whole request document.
@@ -2053,6 +2051,12 @@ func joinOJSONSetPath(prefix, segment string) string {
 	return prefix + "." + segment
 }
 
+// EscapeOJSONSetPathKey escapes a single JSON object key for safe interpolation
+// into ojson Get, Set, SetRaw, and Delete paths.
+func EscapeOJSONSetPathKey(key string) string {
+	return escapeOJSONSetPathKey(key)
+}
+
 func escapeOJSONSetPathKey(key string) string {
 	if key == "" {
 		return key
@@ -2267,7 +2271,7 @@ func mergeConditionals(jsonStr string) string {
 		}
 
 		props.ForEach(func(key, value ojson.Result) bool {
-			destPath := joinPath(parentPath, "properties."+escapeGJSONPathKey(key.String()))
+			destPath := joinPath(parentPath, "properties."+escapeOJSONSetPathKey(key.String()))
 			if !doc.Get(destPath).Exists() {
 				if doc.SetRaw(destPath, value.Raw) == nil {
 					modified = true
@@ -2320,7 +2324,7 @@ func mergeAllOf(jsonStr string) string {
 				case "if", "then", "else", "allOf":
 					// Conditional applicability cannot be represented by the upstream schema.
 				default:
-					destination := joinPath(parentPath, escapeGJSONPathKey(field))
+					destination := joinPath(parentPath, escapeOJSONSetPathKey(field))
 					mergeMissingSchemaAtPathDoc(doc, destination, value)
 				}
 				return true
@@ -2348,7 +2352,7 @@ func mergeMissingSchemaAtPathDoc(doc *ojson.Doc, destination string, incoming oj
 		return
 	}
 	incoming.ForEach(func(key, value ojson.Result) bool {
-		child := joinPath(destination, escapeGJSONPathKey(key.String()))
+		child := joinPath(destination, escapeOJSONSetPathKey(key.String()))
 		mergeMissingSchemaAtPathDoc(doc, child, value)
 		return true
 	})
@@ -2376,7 +2380,7 @@ func materializeRequiredOnlyBranch(item, parentProps ojson.Result) (ojson.Result
 	}
 	doc := ojson.NewDocString(item.Raw)
 	for _, reqName := range reqs {
-		escaped := escapeGJSONPathKey(reqName)
+		escaped := escapeOJSONSetPathKey(reqName)
 		propVal := parentProps.Get(escaped)
 		if !propVal.Exists() {
 			return ojson.Result{}, false
@@ -2534,7 +2538,7 @@ func flattenAnyOfOneOf(jsonStr string, preserveOneOf, flattenMultiBranch bool) s
 			for _, item := range nonNullItems {
 				if branchProps := item.Get("properties"); branchProps.IsObject() {
 					branchProps.ForEach(func(propKey, propVal ojson.Result) bool {
-						destPath := joinPath(parentPath, "properties."+escapeGJSONPathKey(propKey.String()))
+						destPath := joinPath(parentPath, "properties."+escapeOJSONSetPathKey(propKey.String()))
 						mergeMissingSchemaAtPathDoc(doc, destPath, propVal)
 						return true
 					})
@@ -2886,7 +2890,7 @@ func walkForExtensions(value ojson.Result, path string, paths *[]string) {
 	if value.IsObject() {
 		value.ForEach(func(key, val ojson.Result) bool {
 			keyStr := key.String()
-			safeKey := escapeGJSONPathKey(keyStr)
+			safeKey := escapeOJSONSetPathKey(keyStr)
 			childPath := joinPath(path, safeKey)
 
 			// If it's an extension field, we delete it and don't need to look at its children.
@@ -2948,7 +2952,7 @@ func cleanupRequiredFields(jsonStr string) string {
 			if _, exists := seen[key]; exists {
 				continue
 			}
-			if props.Get(escapeGJSONPathKey(key)).Exists() {
+			if props.Get(escapeOJSONSetPathKey(key)).Exists() {
 				seen[key] = struct{}{}
 				valid = append(valid, key)
 			}
@@ -3065,7 +3069,7 @@ func walkForFields(value ojson.Result, path string, fields map[string]struct{}, 
 	case ojson.JSON:
 		value.ForEach(func(key, val ojson.Result) bool {
 			keyStr := key.String()
-			safeKey := escapeGJSONPathKey(keyStr)
+			safeKey := escapeOJSONSetPathKey(keyStr)
 
 			var childPath string
 			if path == "" {
@@ -3226,13 +3230,6 @@ func orDefault(val, def string) string {
 		return def
 	}
 	return val
-}
-
-func escapeGJSONPathKey(key string) string {
-	if strings.IndexAny(key, `\.*?`) == -1 {
-		return key
-	}
-	return gjsonPathKeyReplacer.Replace(key)
 }
 
 func unescapeGJSONPathKey(key string) string {
