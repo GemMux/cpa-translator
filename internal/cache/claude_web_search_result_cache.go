@@ -17,6 +17,18 @@ import (
 const (
 	defaultClaudeWebSearchResultTTL   = 24 * time.Hour
 	defaultClaudeWebSearchResultLimit = 1024
+
+	// ClaudeWebSearchResultCacheMaxBytesPerEntry bounds one cached web search result payload.
+	ClaudeWebSearchResultCacheMaxBytesPerEntry = 16 << 20
+
+	// ClaudeWebSearchResultCacheMaxTotalBytes bounds aggregate in-process cached
+	// web search results across all entries.
+	ClaudeWebSearchResultCacheMaxTotalBytes = 256 << 20
+)
+
+var (
+	claudeWebSearchResultMaxBytesPerEntry = ClaudeWebSearchResultCacheMaxBytesPerEntry
+	claudeWebSearchResultMaxTotalBytes    = ClaudeWebSearchResultCacheMaxTotalBytes
 )
 
 type claudeWebSearchResultEntry struct {
@@ -27,10 +39,11 @@ type claudeWebSearchResultEntry struct {
 }
 
 var (
-	claudeWebSearchResultMu    sync.Mutex
-	claudeWebSearchResultIndex = make(map[string]*list.Element)
-	claudeWebSearchResultOrder = list.New()
-	claudeWebSearchResultNow   = time.Now
+	claudeWebSearchResultMu         sync.Mutex
+	claudeWebSearchResultIndex      = make(map[string]*list.Element)
+	claudeWebSearchResultOrder      = list.New()
+	claudeWebSearchResultTotalBytes int
+	claudeWebSearchResultNow        = time.Now
 )
 
 type claudeWebSearchResultKVClient interface {
@@ -72,7 +85,7 @@ func CacheClaudeWebSearchResult(sessionKey, toolUseID string, content []byte, tt
 // web_search_tool_result block for completed response paths.
 func CacheClaudeWebSearchResultBestEffort(ctx context.Context, sessionKey, toolUseID string, content []byte, ttl time.Duration, limit int) bool {
 	key, ok := claudeWebSearchResultKey(sessionKey, toolUseID)
-	if !ok || len(content) == 0 {
+	if !ok || len(content) == 0 || len(content) > claudeWebSearchResultMaxBytesPerEntry {
 		return false
 	}
 	if ttl <= 0 {
@@ -96,6 +109,9 @@ func CacheClaudeWebSearchResultBestEffort(ctx context.Context, sessionKey, toolU
 	if limit <= 0 {
 		limit = defaultClaudeWebSearchResultLimit
 	}
+	if len(content) > claudeWebSearchResultMaxTotalBytes {
+		return false
+	}
 	cacheCleanupOnce.Do(startCacheCleanup)
 
 	claudeWebSearchResultMu.Lock()
@@ -105,7 +121,7 @@ func CacheClaudeWebSearchResultBestEffort(ctx context.Context, sessionKey, toolU
 	if element, exists := claudeWebSearchResultIndex[key]; exists {
 		removeClaudeWebSearchResultLocked(element)
 	}
-	if claudeWebSearchResultOrder.Len() >= limit {
+	if claudeWebSearchResultOrder.Len() >= limit || claudeWebSearchResultTotalBytes+len(content) > claudeWebSearchResultMaxTotalBytes {
 		purgeExpiredClaudeWebSearchResultLocked(now)
 	}
 	entry := &claudeWebSearchResultEntry{
@@ -115,9 +131,11 @@ func CacheClaudeWebSearchResultBestEffort(ctx context.Context, sessionKey, toolU
 		expiresAt: now.Add(ttl),
 	}
 	claudeWebSearchResultIndex[key] = claudeWebSearchResultOrder.PushFront(entry)
-	for claudeWebSearchResultOrder.Len() > limit {
+	claudeWebSearchResultTotalBytes += len(entry.content)
+	for claudeWebSearchResultOrder.Len() > limit || claudeWebSearchResultTotalBytes > claudeWebSearchResultMaxTotalBytes {
 		oldest := claudeWebSearchResultOrder.Back()
 		if oldest == nil {
+			claudeWebSearchResultTotalBytes = 0
 			break
 		}
 		removeClaudeWebSearchResultLocked(oldest)
@@ -195,6 +213,7 @@ func ClearClaudeWebSearchResultCache() {
 	defer claudeWebSearchResultMu.Unlock()
 	claudeWebSearchResultIndex = make(map[string]*list.Element)
 	claudeWebSearchResultOrder.Init()
+	claudeWebSearchResultTotalBytes = 0
 }
 
 func purgeExpiredClaudeWebSearchResultCache(now time.Time) {
@@ -216,6 +235,10 @@ func purgeExpiredClaudeWebSearchResultLocked(now time.Time) {
 
 func removeClaudeWebSearchResultLocked(element *list.Element) {
 	entry := element.Value.(*claudeWebSearchResultEntry)
+	claudeWebSearchResultTotalBytes -= len(entry.content)
+	if claudeWebSearchResultTotalBytes < 0 {
+		claudeWebSearchResultTotalBytes = 0
+	}
 	delete(claudeWebSearchResultIndex, entry.key)
 	claudeWebSearchResultOrder.Remove(element)
 }

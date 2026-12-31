@@ -38,12 +38,139 @@ const (
 	// SignatureCacheMaxEntries bounds the maximum number of local cached
 	// signatures retained per model-group bucket.
 	SignatureCacheMaxEntries = 10240
+
+	// SignatureCacheMaxGroups bounds the maximum number of outer (scope, modelGroup)
+	// buckets retained in local process memory. Least recently used buckets are evicted.
+	SignatureCacheMaxGroups = 1024
 )
 
-var signatureCacheMaxEntries = SignatureCacheMaxEntries
+var (
+	signatureCacheMaxEntries = SignatureCacheMaxEntries
+	signatureCacheMaxGroups  = SignatureCacheMaxGroups
+)
+
+type groupCacheStoreEntry struct {
+	key   string
+	cache *groupCache
+}
+
+// groupCacheStore is a bounded outer LRU map of (scope, modelGroup) -> *groupCache.
+// Locking invariant: mu is NEVER held while acquiring any groupCache.mu; callers
+// may call CompareAndDelete while holding groupCache.mu, making lock order strictly
+// groupCache.mu -> groupCacheStore.mu.
+type groupCacheStore struct {
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	order   *list.List
+}
+
+func newGroupCacheStore() *groupCacheStore {
+	return &groupCacheStore{
+		entries: make(map[string]*list.Element),
+		order:   list.New(),
+	}
+}
+
+func (s *groupCacheStore) Load(key string) (any, bool) {
+	s.mu.Lock()
+	elem, ok := s.entries[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil, false
+	}
+	s.order.MoveToFront(elem)
+	sc := elem.Value.(groupCacheStoreEntry).cache
+	s.mu.Unlock()
+	return sc, true
+}
+
+func (s *groupCacheStore) Peek(key string) (*groupCache, bool) {
+	s.mu.Lock()
+	elem, ok := s.entries[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil, false
+	}
+	sc := elem.Value.(groupCacheStoreEntry).cache
+	s.mu.Unlock()
+	return sc, true
+}
+
+func (s *groupCacheStore) GetOrCreate(key string, create func() *groupCache) *groupCache {
+	maxGroups := signatureCacheMaxGroups
+	if maxGroups < 1 {
+		maxGroups = 1
+	}
+	s.mu.Lock()
+	if elem, ok := s.entries[key]; ok {
+		s.order.MoveToFront(elem)
+		sc := elem.Value.(groupCacheStoreEntry).cache
+		s.mu.Unlock()
+		return sc
+	}
+	sc := create()
+	elem := s.order.PushFront(groupCacheStoreEntry{key: key, cache: sc})
+	s.entries[key] = elem
+
+	var evicted []*groupCache
+	for s.order.Len() > maxGroups {
+		oldest := s.order.Back()
+		if oldest == nil {
+			break
+		}
+		item := oldest.Value.(groupCacheStoreEntry)
+		delete(s.entries, item.key)
+		s.order.Remove(oldest)
+		evicted = append(evicted, item.cache)
+	}
+	s.mu.Unlock()
+
+	for _, old := range evicted {
+		old.mu.Lock()
+		old.clearLocked()
+		old.deleted = true
+		old.mu.Unlock()
+	}
+	return sc
+}
+
+func (s *groupCacheStore) CompareAndDelete(key string, target *groupCache) bool {
+	s.mu.Lock()
+	elem, ok := s.entries[key]
+	if !ok || elem.Value.(groupCacheStoreEntry).cache != target {
+		s.mu.Unlock()
+		return false
+	}
+	delete(s.entries, key)
+	s.order.Remove(elem)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *groupCacheStore) Range(fn func(key string, sc *groupCache) bool) {
+	s.mu.Lock()
+	snapshot := make([]groupCacheStoreEntry, 0, len(s.entries))
+	for elem := s.order.Front(); elem != nil; elem = elem.Next() {
+		snapshot = append(snapshot, elem.Value.(groupCacheStoreEntry))
+	}
+	s.mu.Unlock()
+
+	for _, item := range snapshot {
+		if !fn(item.key, item.cache) {
+			return
+		}
+	}
+}
+
+func (s *groupCacheStore) Len() int {
+	s.mu.Lock()
+	n := len(s.entries)
+	s.mu.Unlock()
+	return n
+}
 
 // signatureCache stores signatures by credential scope and model group -> textHash -> SignatureEntry
-var signatureCache sync.Map
+var signatureCache = newGroupCacheStore()
 
 type signatureCacheScopeContextKey struct{}
 
@@ -207,12 +334,9 @@ func getOrCreateGroupCache(groupKey string) *groupCache {
 	// Start background cleanup on first access
 	cacheCleanupOnce.Do(startCacheCleanup)
 
-	if val, ok := signatureCache.Load(groupKey); ok {
-		return val.(*groupCache)
-	}
-	sc := newGroupCache(signatureCacheMaxEntries)
-	actual, _ := signatureCache.LoadOrStore(groupKey, sc)
-	return actual.(*groupCache)
+	return signatureCache.GetOrCreate(groupKey, func() *groupCache {
+		return newGroupCache(signatureCacheMaxEntries)
+	})
 }
 
 // startCacheCleanup launches a background goroutine that periodically
@@ -230,8 +354,7 @@ func startCacheCleanup() {
 // purgeExpiredCaches removes caches with no valid (non-expired) entries.
 func purgeExpiredCaches() {
 	now := time.Now()
-	signatureCache.Range(func(key, value any) bool {
-		sc := value.(*groupCache)
+	signatureCache.Range(func(key string, sc *groupCache) bool {
 		sc.mu.Lock()
 		// Remove expired entries
 		sc.purgeExpiredLocked(now, ThoughtSignatureTTL())
@@ -383,23 +506,22 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 // ClearSignatureCache clears signature cache for a specific model group or all groups.
 func ClearSignatureCache(modelName string) {
 	if modelName == "" {
-		signatureCache.Range(func(key, value any) bool {
-			clearGroupCache(key, value.(*groupCache))
+		signatureCache.Range(func(key string, sc *groupCache) bool {
+			clearGroupCache(key, sc)
 			return true
 		})
 		return
 	}
 	groupKey := GetModelGroup(modelName)
-	signatureCache.Range(func(key, value any) bool {
-		cacheKey, ok := key.(string)
-		if ok && (cacheKey == groupKey || strings.HasSuffix(cacheKey, "\x00"+groupKey)) {
-			clearGroupCache(key, value.(*groupCache))
+	signatureCache.Range(func(cacheKey string, sc *groupCache) bool {
+		if cacheKey == groupKey || strings.HasSuffix(cacheKey, "\x00"+groupKey) {
+			clearGroupCache(cacheKey, sc)
 		}
 		return true
 	})
 }
 
-func clearGroupCache(key any, sc *groupCache) {
+func clearGroupCache(key string, sc *groupCache) {
 	sc.mu.Lock()
 	sc.clearLocked()
 	if !sc.deleted {
@@ -427,11 +549,10 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string) 
 	}
 	groupKey := signatureCacheGroupKey(modelName, scope)
 	textHash := hashText(text)
-	val, ok := signatureCache.Load(groupKey)
+	sc, ok := signatureCache.Peek(groupKey)
 	if !ok {
 		return nil
 	}
-	sc := val.(*groupCache)
 	sc.mu.Lock()
 	sc.deleteLocked(textHash)
 	if sc.lenLocked() == 0 && !sc.deleted {
