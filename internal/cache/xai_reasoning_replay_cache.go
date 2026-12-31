@@ -26,16 +26,31 @@ const (
 	// XAIReasoningReplayCacheEvictBatchSize leaves headroom after the cache
 	// reaches capacity so high write volume does not rescan the map every turn.
 	XAIReasoningReplayCacheEvictBatchSize = 128
+
+	// XAIReasoningReplayCacheMaxBytesPerEntry bounds serialized items for one entry.
+	XAIReasoningReplayCacheMaxBytesPerEntry = 16 << 20
+
+	// XAIReasoningReplayCacheMaxTotalBytes bounds aggregate in-process xAI
+	// reasoning replay content across all entries.
+	XAIReasoningReplayCacheMaxTotalBytes = 256 << 20
+)
+
+var (
+	xaiReasoningReplayCacheMaxBytesPerEntry = XAIReasoningReplayCacheMaxBytesPerEntry
+	xaiReasoningReplayCacheMaxTotalBytes    = XAIReasoningReplayCacheMaxTotalBytes
 )
 
 type xaiReasoningReplayEntry struct {
 	Items     [][]byte
 	Timestamp time.Time
+	Seq       uint64
 }
 
 var (
-	xaiReasoningReplayMu      sync.Mutex
-	xaiReasoningReplayEntries = make(map[string]xaiReasoningReplayEntry)
+	xaiReasoningReplayMu         sync.Mutex
+	xaiReasoningReplayEntries    = make(map[string]xaiReasoningReplayEntry)
+	xaiReasoningReplayTotalBytes int
+	xaiReasoningReplayNextSeq    uint64
 )
 
 type xaiReasoningReplayKVClient interface {
@@ -120,13 +135,17 @@ func StoreXAIReasoningReplayItems(ctx context.Context, modelName, sessionKey str
 	now := time.Now()
 	xaiReasoningReplayMu.Lock()
 	defer xaiReasoningReplayMu.Unlock()
+	if previous, exists := xaiReasoningReplayEntries[key]; exists {
+		xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(previous.Items)
+	}
+	xaiReasoningReplayTotalBytes += xaiReasoningReplayEntryBytes(normalized)
+	xaiReasoningReplayNextSeq++
 	xaiReasoningReplayEntries[key] = xaiReasoningReplayEntry{
 		Items:     normalized,
 		Timestamp: now,
+		Seq:       xaiReasoningReplayNextSeq,
 	}
-	if len(xaiReasoningReplayEntries) > XAIReasoningReplayCacheMaxEntries {
-		evictOldestXAIReasoningReplayEntriesLocked(XAIReasoningReplayCacheEvictBatchSize)
-	}
+	enforceXAIReasoningReplayLimitsLocked()
 	return XAIReasoningReplayStored
 }
 
@@ -183,10 +202,13 @@ func GetXAIReasoningReplayItemsRequired(ctx context.Context, modelName, sessionK
 		return nil, false, nil
 	}
 	if now.Sub(entry.Timestamp) > XAIReasoningReplayCacheTTL {
+		xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(entry.Items)
 		delete(xaiReasoningReplayEntries, key)
 		return nil, false, nil
 	}
 	entry.Timestamp = now
+	xaiReasoningReplayNextSeq++
+	entry.Seq = xaiReasoningReplayNextSeq
 	xaiReasoningReplayEntries[key] = entry
 	return cloneXAIReasoningReplayItems(entry.Items), true, nil
 }
@@ -214,7 +236,10 @@ func DeleteXAIReasoningReplayItemRequired(ctx context.Context, modelName, sessio
 		return errDel
 	}
 	xaiReasoningReplayMu.Lock()
-	delete(xaiReasoningReplayEntries, key)
+	if entry, exists := xaiReasoningReplayEntries[key]; exists {
+		xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(entry.Items)
+		delete(xaiReasoningReplayEntries, key)
+	}
 	xaiReasoningReplayMu.Unlock()
 	return nil
 }
@@ -223,6 +248,7 @@ func DeleteXAIReasoningReplayItemRequired(ctx context.Context, modelName, sessio
 func ClearXAIReasoningReplayCache() {
 	xaiReasoningReplayMu.Lock()
 	xaiReasoningReplayEntries = make(map[string]xaiReasoningReplayEntry)
+	xaiReasoningReplayTotalBytes = 0
 	xaiReasoningReplayMu.Unlock()
 }
 
@@ -244,9 +270,14 @@ func xaiReasoningReplayKVKey(modelName, sessionKey string) string {
 func normalizeXAIReasoningReplayItems(items [][]byte) ([][]byte, bool) {
 	normalized := make([][]byte, 0, len(items))
 	hasReplayAnchor := false
+	totalBytes := 0
 	for _, item := range items {
 		normalizedItem, ok := normalizeXAIReasoningReplayItem(item)
 		if ok {
+			totalBytes += len(normalizedItem)
+			if totalBytes > xaiReasoningReplayCacheMaxBytesPerEntry {
+				return nil, false
+			}
 			normalized = append(normalized, normalizedItem)
 			switch strings.TrimSpace(ojson.GetBytesNoCopy(normalizedItem, "type").String()) {
 			case "reasoning", "function_call", "custom_tool_call":
@@ -378,6 +409,61 @@ func cloneXAIReasoningReplayItems(items [][]byte) [][]byte {
 	return cloned
 }
 
+func xaiReasoningReplayEntryBytes(items [][]byte) int {
+	total := 0
+	for _, item := range items {
+		total += len(item)
+	}
+	return total
+}
+
+func enforceXAIReasoningReplayLimitsLocked() {
+	if len(xaiReasoningReplayEntries) == 0 {
+		xaiReasoningReplayTotalBytes = 0
+		return
+	}
+	if len(xaiReasoningReplayEntries) <= XAIReasoningReplayCacheMaxEntries &&
+		xaiReasoningReplayTotalBytes <= xaiReasoningReplayCacheMaxTotalBytes {
+		return
+	}
+	type candidate struct {
+		key       string
+		timestamp time.Time
+		seq       uint64
+	}
+	candidates := make([]candidate, 0, len(xaiReasoningReplayEntries))
+	for key, entry := range xaiReasoningReplayEntries {
+		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp, seq: entry.Seq})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].timestamp.Equal(candidates[j].timestamp) {
+			return candidates[i].timestamp.Before(candidates[j].timestamp)
+		}
+		return candidates[i].seq < candidates[j].seq
+	})
+	evictMin := 0
+	if len(xaiReasoningReplayEntries) > XAIReasoningReplayCacheMaxEntries {
+		evictMin = XAIReasoningReplayCacheEvictBatchSize
+		if excess := len(xaiReasoningReplayEntries) - XAIReasoningReplayCacheMaxEntries; excess > evictMin {
+			evictMin = excess
+		}
+	}
+	for i, c := range candidates {
+		if i >= evictMin &&
+			len(xaiReasoningReplayEntries) <= XAIReasoningReplayCacheMaxEntries &&
+			xaiReasoningReplayTotalBytes <= xaiReasoningReplayCacheMaxTotalBytes {
+			break
+		}
+		if entry, ok := xaiReasoningReplayEntries[c.key]; ok {
+			xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(entry.Items)
+			delete(xaiReasoningReplayEntries, c.key)
+		}
+	}
+	if len(xaiReasoningReplayEntries) == 0 || xaiReasoningReplayTotalBytes < 0 {
+		xaiReasoningReplayTotalBytes = 0
+	}
+}
+
 func evictOldestXAIReasoningReplayEntriesLocked(count int) {
 	if count <= 0 || len(xaiReasoningReplayEntries) == 0 {
 		return
@@ -385,19 +471,29 @@ func evictOldestXAIReasoningReplayEntriesLocked(count int) {
 	type candidate struct {
 		key       string
 		timestamp time.Time
+		seq       uint64
 	}
 	candidates := make([]candidate, 0, len(xaiReasoningReplayEntries))
 	for key, entry := range xaiReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
+		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp, seq: entry.Seq})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].timestamp.Before(candidates[j].timestamp)
+		if !candidates[i].timestamp.Equal(candidates[j].timestamp) {
+			return candidates[i].timestamp.Before(candidates[j].timestamp)
+		}
+		return candidates[i].seq < candidates[j].seq
 	})
 	if count > len(candidates) {
 		count = len(candidates)
 	}
 	for i := 0; i < count; i++ {
-		delete(xaiReasoningReplayEntries, candidates[i].key)
+		if entry, ok := xaiReasoningReplayEntries[candidates[i].key]; ok {
+			xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(entry.Items)
+			delete(xaiReasoningReplayEntries, candidates[i].key)
+		}
+	}
+	if len(xaiReasoningReplayEntries) == 0 || xaiReasoningReplayTotalBytes < 0 {
+		xaiReasoningReplayTotalBytes = 0
 	}
 }
 
@@ -405,8 +501,12 @@ func purgeExpiredXAIReasoningReplayCache(now time.Time) {
 	xaiReasoningReplayMu.Lock()
 	for key, entry := range xaiReasoningReplayEntries {
 		if now.Sub(entry.Timestamp) > XAIReasoningReplayCacheTTL {
+			xaiReasoningReplayTotalBytes -= xaiReasoningReplayEntryBytes(entry.Items)
 			delete(xaiReasoningReplayEntries, key)
 		}
+	}
+	if len(xaiReasoningReplayEntries) == 0 || xaiReasoningReplayTotalBytes < 0 {
+		xaiReasoningReplayTotalBytes = 0
 	}
 	xaiReasoningReplayMu.Unlock()
 }

@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -22,10 +23,14 @@ import (
 const geminiResponsesThoughtSignature = "skip_thought_signature_validator"
 
 func ConvertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	return convertOpenAIResponsesRequestToGemini(modelName, inputRawJSON, stream)
+	return convertOpenAIResponsesRequestToGemini(context.Background(), modelName, inputRawJSON, stream)
 }
 
-func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+func ConvertOpenAIResponsesRequestToGeminiWithContext(ctx context.Context, modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertOpenAIResponsesRequestToGemini(ctx, modelName, inputRawJSON, stream)
+}
+
+func convertOpenAIResponsesRequestToGemini(ctx context.Context, modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
 
@@ -126,7 +131,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 
 	// Convert input messages to Gemini contents format
 	if input := root.Get("input"); input.Exists() && input.IsArray() {
-		inputItems, hasGeminiCarrier := normalizeGeminiResponsesCarriers(restoreGeminiResponsesTextSignatures(modelName, normalizeOpenAIResponsesToolSearchItems(input.Array(), forwardMap)))
+		inputItems, hasGeminiCarrier := normalizeGeminiResponsesCarriers(restoreGeminiResponsesTextSignatures(ctx, modelName, normalizeOpenAIResponsesToolSearchItems(input.Array(), forwardMap)))
 		if hasGeminiCarrier && !isClaudeTarget {
 			useGeminiNativeReasoningLayout = true
 		}
