@@ -2057,6 +2057,35 @@ func EscapeOJSONSetPathKey(key string) string {
 	return escapeOJSONSetPathKey(key)
 }
 
+// EscapeOJSONSetObjectKey escapes a single JSON object key for safe
+// interpolation into ojson Set, SetRaw, and SetRawBytes paths. Unlike
+// EscapeOJSONSetPathKey, it prefixes array-index-like keys (all ASCII digits,
+// "-1", or empty string) with ":" so ojson always treats the segment as an
+// object key rather than creating or indexing an array. Do not use this helper
+// for ojson Get or Delete paths.
+func EscapeOJSONSetObjectKey(key string) string {
+	return escapeOJSONSetObjectKey(key)
+}
+
+func escapeOJSONSetObjectKey(key string) string {
+	if key == "" || key == "-1" || isAllASCIIDigits(key) {
+		return ":" + key
+	}
+	return escapeOJSONSetPathKey(key)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func escapeOJSONSetPathKey(key string) string {
 	if key == "" {
 		return key
@@ -2270,10 +2299,18 @@ func mergeConditionals(jsonStr string) string {
 			continue
 		}
 
+		propsPath := joinPath(parentPath, "properties")
 		props.ForEach(func(key, value ojson.Result) bool {
-			destPath := joinPath(parentPath, "properties."+escapeOJSONSetPathKey(key.String()))
-			if !doc.Get(destPath).Exists() {
-				if doc.SetRaw(destPath, value.Raw) == nil {
+			keyStr := key.String()
+			getPath := joinPath(propsPath, escapeOJSONSetPathKey(keyStr))
+			if !doc.Get(getPath).Exists() {
+				if !doc.Get(propsPath).IsObject() {
+					if doc.SetRaw(propsPath, "{}") != nil {
+						return true
+					}
+				}
+				setPath := joinPath(propsPath, escapeOJSONSetObjectKey(keyStr))
+				if doc.SetRaw(setPath, value.Raw) == nil {
 					modified = true
 				}
 			}
@@ -2379,13 +2416,15 @@ func materializeRequiredOnlyBranch(item, parentProps ojson.Result) (ojson.Result
 		return ojson.Result{}, false
 	}
 	doc := ojson.NewDocString(item.Raw)
+	if !doc.Get("properties").IsObject() {
+		_ = doc.SetRaw("properties", "{}")
+	}
 	for _, reqName := range reqs {
-		escaped := escapeOJSONSetPathKey(reqName)
-		propVal := parentProps.Get(escaped)
+		propVal := parentProps.Get(escapeOJSONSetPathKey(reqName))
 		if !propVal.Exists() {
 			return ojson.Result{}, false
 		}
-		_ = doc.SetRaw("properties."+escaped, propVal.Raw)
+		_ = doc.SetRaw("properties."+escapeOJSONSetObjectKey(reqName), propVal.Raw)
 	}
 	_ = doc.Set("type", "object")
 	return ojson.Parse(doc.String()), true

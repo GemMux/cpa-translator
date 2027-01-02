@@ -2,12 +2,11 @@ package registry
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestValidateDevinModelsJSONAggregatesLightning(t *testing.T) {
@@ -178,25 +177,19 @@ func TestEmbeddedDevinModelsLoadedOnStartup(t *testing.T) {
 	}
 }
 
-func TestDevinModelsRemoteFetchFallback(t *testing.T) {
-	// Test remote failure maintains existing embedded data
+func TestDevinModelsLocalFetchFallback(t *testing.T) {
+	// Test failure/remote URL rejection maintains existing embedded data
 	origURLs := devinModelsURLs
 	defer func() { devinModelsURLs = origURLs }()
 
-	// Point to failing server
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "server error", http.StatusInternalServerError)
-	}))
-	defer ts.Close()
-
-	devinModelsURLs = []string{ts.URL + "/devin_models.json"}
+	devinModelsURLs = []string{"https://example.com/devin_models.json", filepath.Join(t.TempDir(), "missing.json")}
 
 	initialCount := len(GetDevinModels())
 	if initialCount == 0 {
 		t.Fatal("expected non-empty initial Devin models")
 	}
 
-	// Attempt refresh from failing remote
+	// Attempt refresh from remote/missing sources
 	tryRefreshDevinModels(context.Background(), "test failing refresh")
 
 	afterCount := len(GetDevinModels())
@@ -204,7 +197,7 @@ func TestDevinModelsRemoteFetchFallback(t *testing.T) {
 		t.Fatalf("expected catalog to remain intact with %d models, got %d", initialCount, afterCount)
 	}
 
-	// Point to succeeding server with valid update
+	// Point to local file with valid update
 	validUpdate := []byte(`{
 		"devin": [
 			{
@@ -215,13 +208,12 @@ func TestDevinModelsRemoteFetchFallback(t *testing.T) {
 		]
 	}`)
 
-	tsValid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(validUpdate)
-	}))
-	defer tsValid.Close()
+	validPath := filepath.Join(t.TempDir(), "devin_models.json")
+	if errWrite := os.WriteFile(validPath, validUpdate, 0600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
 
-	devinModelsURLs = []string{tsValid.URL + "/devin_models.json"}
+	devinModelsURLs = []string{validPath}
 	tryRefreshDevinModels(context.Background(), "test succeeding refresh")
 
 	updatedModels := GetDevinModels()
@@ -244,47 +236,6 @@ func TestDevinModelsRemoteFetchFallback(t *testing.T) {
 
 	// Restore original embedded data for following tests
 	_, _ = loadDevinModelsFromBytes(embeddedDevinModelsJSON, "restore-embed")
-}
-
-func TestFetchDevinModelsFromRemote_ContextNotCanceledBeforeRead_Issue6095(t *testing.T) {
-	origURLs := devinModelsURLs
-	defer func() { devinModelsURLs = origURLs }()
-
-	headerFlushed := make(chan struct{})
-	sendBody := make(chan struct{})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		close(headerFlushed)
-		<-sendBody
-		_, _ = w.Write([]byte(`{"devin": [{"id": "devin/swe-2"}]}`))
-	}))
-	defer ts.Close()
-
-	go func() {
-		<-headerFlushed
-		// Yield briefly to let client.Do return and advance to body reading before streaming body chunks.
-		time.Sleep(20 * time.Millisecond)
-		close(sendBody)
-	}()
-
-	devinModelsURLs = []string{ts.URL + "/devin_models.json"}
-
-	body, source := fetchDevinModelsFromRemote(context.Background())
-	if body == nil || source == "" {
-		t.Fatalf("expected successful fetch of devin models, got nil body (source=%q)", source)
-	}
-	expectedBody := `{"devin": [{"id": "devin/swe-2"}]}`
-	if string(body) != expectedBody {
-		t.Fatalf("expected body %q, got %q", expectedBody, string(body))
-	}
-	expectedSource := ts.URL + "/devin_models.json"
-	if source != expectedSource {
-		t.Fatalf("expected source %q, got %q", expectedSource, source)
-	}
 }
 
 func TestDevinSWE16Slow_Issue6111(t *testing.T) {

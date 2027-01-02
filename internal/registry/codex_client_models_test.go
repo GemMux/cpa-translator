@@ -2,8 +2,8 @@ package registry
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -249,30 +249,26 @@ func TestLoadCodexClientModelsRejectsInvalidWithoutReplacing(t *testing.T) {
 	}
 }
 
-func TestFetchCodexClientModelsFallsBackToNextURL(t *testing.T) {
-	invalidServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-5.6-sol"}]}`))
-	}))
-	defer invalidServer.Close()
+func TestFetchCodexClientModelsFallsBackToNextSource(t *testing.T) {
+	dir := t.TempDir()
+	invalidPath := filepath.Join(dir, "invalid.json")
+	if errWrite := os.WriteFile(invalidPath, []byte(`{"models":[{"slug":"gpt-5.6-sol"}]}`), 0600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
 
 	validCatalog := testCodexClientCatalog(t, testCodexClientModel("gpt-5.5", 1))
-	validServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("method = %s, want GET", r.Method)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(validCatalog)
-	}))
-	defer validServer.Close()
+	validPath := filepath.Join(dir, "valid.json")
+	if errWrite := os.WriteFile(validPath, validCatalog, 0600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
 
 	previousURLs := codexClientModelsURLs
-	codexClientModelsURLs = []string{invalidServer.URL, validServer.URL}
+	codexClientModelsURLs = []string{"https://example.com/ignored.json", invalidPath, validPath}
 	t.Cleanup(func() { codexClientModelsURLs = previousURLs })
 
-	data, sourceURL := fetchCodexClientModelsFromRemote(context.Background())
-	if sourceURL != validServer.URL {
-		t.Fatalf("source URL = %q, want %q", sourceURL, validServer.URL)
+	data, sourcePath := fetchCodexClientModelsFromRemote(context.Background())
+	if sourcePath != validPath {
+		t.Fatalf("source path = %q, want %q", sourcePath, validPath)
 	}
 	if string(data) != string(validCatalog) {
 		t.Fatalf("catalog = %s, want %s", data, validCatalog)
@@ -304,45 +300,45 @@ func TestRefreshCodexClientModelsKeepsLastValidSnapshot(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		statusCode int
-		body       string
+		name    string
+		missing bool
+		remote  bool
+		body    string
 	}{
-		{name: "remote files missing", statusCode: http.StatusNotFound},
-		{name: "remote JSON malformed", statusCode: http.StatusOK, body: `{"models":`},
-		{name: "remote JSON incomplete", statusCode: http.StatusOK, body: `{"models":[{"slug":"gpt-5.5"}]}`},
-		{name: "invalid effort updates type", statusCode: http.StatusOK, body: invalid.String()},
+		{name: "remote URL disabled", remote: true},
+		{name: "local files missing", missing: true},
+		{name: "local JSON malformed", body: `{"models":`},
+		{name: "local JSON incomplete", body: `{"models":[{"slug":"gpt-5.5"}]}`},
+		{name: "invalid effort updates type", body: invalid.String()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			servers := make([]*httptest.Server, 0, 2)
-			urls := make([]string, 0, 2)
-			for range 2 {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(tt.statusCode)
-					_, _ = w.Write([]byte(tt.body))
-				}))
-				servers = append(servers, server)
-				urls = append(urls, server.URL)
-			}
-			defer func() {
-				for _, server := range servers {
-					server.Close()
+			var sources []string
+			switch {
+			case tt.remote:
+				sources = []string{"https://example.com/codex.json"}
+			case tt.missing:
+				sources = []string{filepath.Join(t.TempDir(), "missing.json")}
+			default:
+				p := filepath.Join(t.TempDir(), "codex.json")
+				if errWrite := os.WriteFile(p, []byte(tt.body), 0600); errWrite != nil {
+					t.Fatal(errWrite)
 				}
-			}()
+				sources = []string{p}
+			}
 
 			before, revision := GetCodexClientModelsSnapshot()
-			codexClientModelsURLs = urls
+			codexClientModelsURLs = sources
 			tryRefreshCodexClientModels(context.Background(), "test refresh")
 			after, afterRevision := GetCodexClientModelsSnapshot()
 			if string(after) != string(before) {
-				t.Fatal("failed remote refresh replaced last valid catalog")
+				t.Fatal("failed refresh replaced last valid catalog")
 			}
 			if afterRevision != revision {
 				t.Fatalf("revision after failed refresh = %d, want %d", afterRevision, revision)
 			}
 			if info := LookupStaticModelInfoByChannel(modelID, "codex"); info == nil || !info.SupportConfigurationUpdate {
-				t.Fatal("failed remote refresh disabled configuration updates")
+				t.Fatal("failed refresh disabled configuration updates")
 			}
 		})
 	}

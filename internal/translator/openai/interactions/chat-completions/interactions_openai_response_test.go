@@ -1143,3 +1143,280 @@ func TestInteractionsChatToolSignatureStreamAndInlineArguments(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertInteractionsResponseToOpenAIStream_FailedAndCancelledCompleted(t *testing.T) {
+	tests := []struct {
+		name     string
+		payload  string
+		wantMsg  string
+		wantType string
+		wantCode string
+	}{
+		{
+			name:     "interaction_completed_failed_default_message",
+			payload:  `data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed"}}`,
+			wantMsg:  "interaction failed",
+			wantType: "server_error",
+		},
+		{
+			name:     "interaction_completed_cancelled_default_message",
+			payload:  `data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"CANCELLED"}}`,
+			wantMsg:  "interaction cancelled",
+			wantType: "server_error",
+		},
+		{
+			name:     "interaction_completed_failed_nested_errors_array",
+			payload:  `data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed","error":null,"errors":[{"message":"safety policy violation","type":"invalid_request_error","code":"SAFETY"}]}}`,
+			wantMsg:  "safety policy violation",
+			wantType: "invalid_request_error",
+			wantCode: "SAFETY",
+		},
+		{
+			name:     "finish_failed_top_level_errors_array",
+			payload:  `data: {"event_type":"finish","status":"failed","errors":[{"message":"malformed function call","code":"MALFORMED_FUNCTION_CALL"}]}`,
+			wantMsg:  "malformed function call",
+			wantType: "server_error",
+			wantCode: "MALFORMED_FUNCTION_CALL",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var param any
+			out := ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(tt.payload), &param)
+			if len(out) != 1 {
+				t.Fatalf("expected 1 error chunk, got %d: %s", len(out), string(bytes.Join(out, []byte("\n"))))
+			}
+			if ojson.GetBytesNoCopy(out[0], "choices").Exists() {
+				t.Fatalf("expected error payload without choices, got: %s", string(out[0]))
+			}
+			if got := ojson.GetBytesNoCopy(out[0], "error.message").String(); got != tt.wantMsg {
+				t.Fatalf("error.message = %q, want %q. Payload: %s", got, tt.wantMsg, string(out[0]))
+			}
+			if got := ojson.GetBytesNoCopy(out[0], "error.type").String(); got != tt.wantType {
+				t.Fatalf("error.type = %q, want %q. Payload: %s", got, tt.wantType, string(out[0]))
+			}
+			codeNode := ojson.GetBytesNoCopy(out[0], "error.code")
+			if tt.wantCode == "" {
+				if codeNode.Exists() {
+					t.Fatalf("expected error.code to be omitted, got %q. Payload: %s", codeNode.String(), string(out[0]))
+				}
+			} else if codeNode.String() != tt.wantCode {
+				t.Fatalf("error.code = %q, want %q. Payload: %s", codeNode.String(), tt.wantCode, string(out[0]))
+			}
+
+			// Duplicate terminal events after a failed completion must not emit another error or stop chunk.
+			dupFinish := ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(`data: {"event_type":"finish","status":"completed"}`), &param)
+			if len(dupFinish) != 0 {
+				t.Fatalf("expected 0 chunks for duplicate finish after failed completion, got %d: %s", len(dupFinish), string(bytes.Join(dupFinish, []byte("\n"))))
+			}
+			dupFail := ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(tt.payload), &param)
+			if len(dupFail) != 0 {
+				t.Fatalf("expected 0 chunks for duplicate failed completion, got %d: %s", len(dupFail), string(bytes.Join(dupFail, []byte("\n"))))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToOpenAINonStream_FailedCancelledAndErrorPayloads(t *testing.T) {
+	errorTests := []struct {
+		name     string
+		raw      string
+		wantMsg  string
+		wantType string
+		wantCode string
+	}{
+		{
+			name:     "failed_status_without_error_object",
+			raw:      `{"id":"i1","model":"gemini-3.1-flash-lite","status":"failed","steps":[]}`,
+			wantMsg:  "interaction failed",
+			wantType: "server_error",
+		},
+		{
+			name:     "cancelled_status_without_error_object",
+			raw:      `{"interaction":{"id":"i1","model":"gemini-3.1-flash-lite","status":"cancelled"}}`,
+			wantMsg:  "interaction cancelled",
+			wantType: "server_error",
+		},
+		{
+			name:     "failed_status_with_null_error_and_errors_array",
+			raw:      `{"id":"i1","status":"failed","error":null,"errors":[{"message":"upstream unavailable","type":"api_error","code":"503"}]}`,
+			wantMsg:  "upstream unavailable",
+			wantType: "api_error",
+			wantCode: "503",
+		},
+		{
+			name:     "top_level_error_payload_without_status",
+			raw:      `{"error":{"message":"quota exceeded","type":"rate_limit_error","code":"429"}}`,
+			wantMsg:  "quota exceeded",
+			wantType: "rate_limit_error",
+			wantCode: "429",
+		},
+		{
+			name:     "nested_interaction_error_payload",
+			raw:      `{"interaction":{"id":"i1","status":"failed","error":{"message":"blocked by safety","code":"SAFETY"}}}`,
+			wantMsg:  "blocked by safety",
+			wantType: "server_error",
+			wantCode: "SAFETY",
+		},
+	}
+
+	for _, tt := range errorTests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := ConvertInteractionsResponseToOpenAINonStream(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(tt.raw), nil)
+			if ojson.GetBytesNoCopy(out, "choices").Exists() {
+				t.Fatalf("expected OpenAI error payload without choices, got: %s", string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "error.message").String(); got != tt.wantMsg {
+				t.Fatalf("error.message = %q, want %q. Output: %s", got, tt.wantMsg, string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "error.type").String(); got != tt.wantType {
+				t.Fatalf("error.type = %q, want %q. Output: %s", got, tt.wantType, string(out))
+			}
+			codeNode := ojson.GetBytesNoCopy(out, "error.code")
+			if tt.wantCode == "" {
+				if codeNode.Exists() {
+					t.Fatalf("expected error.code to be omitted, got %q. Output: %s", codeNode.String(), string(out))
+				}
+			} else if codeNode.String() != tt.wantCode {
+				t.Fatalf("error.code = %q, want %q. Output: %s", codeNode.String(), tt.wantCode, string(out))
+			}
+		})
+	}
+
+	okTests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "completed_with_null_error",
+			raw:  `{"id":"i1","model":"gemini-3.1-flash-lite","status":"completed","error":null,"steps":[{"type":"model_output","content":[{"type":"text","text":"all good"}]}]}`,
+		},
+		{
+			name: "completed_with_empty_error_object",
+			raw:  `{"id":"i1","model":"gemini-3.1-flash-lite","status":"completed","error":{},"steps":[{"type":"model_output","content":[{"type":"text","text":"all good"}]}]}`,
+		},
+	}
+
+	for _, tt := range okTests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := ConvertInteractionsResponseToOpenAINonStream(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(tt.raw), nil)
+			if ojson.GetBytesNoCopy(out, "error").Exists() {
+				t.Fatalf("expected normal completion response, got error: %s", string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "all good" {
+				t.Fatalf("message.content = %q, want %q. Output: %s", got, "all good", string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "choices.0.finish_reason").String(); got != "stop" {
+				t.Fatalf("finish_reason = %q, want stop. Output: %s", got, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToOpenAIStream_SnapshotModelOutputAndDeduplication(t *testing.T) {
+	collectContent := func(chunks [][]byte) string {
+		var b strings.Builder
+		for _, chunk := range chunks {
+			b.WriteString(ojson.GetBytesNoCopy(chunk, "choices.0.delta.content").String())
+		}
+		return b.String()
+	}
+
+	t.Run("snapshot_only_unindexed_model_output", func(t *testing.T) {
+		var param any
+		chunks := ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i_snap","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"hello from snapshot"}]}]}}`), &param)
+		if got := collectContent(chunks); got != "hello from snapshot" {
+			t.Fatalf("content = %q, want %q. Chunks: %s", got, "hello from snapshot", string(bytes.Join(chunks, []byte("\n"))))
+		}
+		if findOpenAIChatChunkValue(chunks, "choices.0.finish_reason", "stop") == nil {
+			t.Fatalf("expected finish_reason=stop. Chunks: %s", string(bytes.Join(chunks, []byte("\n"))))
+		}
+	})
+
+	t.Run("snapshot_only_indexed_multipart_model_output", func(t *testing.T) {
+		var param any
+		chunks := ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i_snap2","status":"completed","steps":[{"index":1,"type":"model_output","content":[{"type":"text","text":"part 1 "},{"type":"text","text":"part 2"}]}]}}`), &param)
+		if got := collectContent(chunks); got != "part 1 part 2" {
+			t.Fatalf("content = %q, want %q. Chunks: %s", got, "part 1 part 2", string(bytes.Join(chunks, []byte("\n"))))
+		}
+	})
+
+	t.Run("deduplicates_streamed_text_with_explicit_index", func(t *testing.T) {
+		var param any
+		events := []string{
+			`data: {"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-3.1-flash-lite"}}`,
+			`data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hello "}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"world"}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+			`data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","steps":[{"index":0,"type":"model_output","content":[{"type":"text","text":"hello world"}]}]}}`,
+		}
+		var chunks [][]byte
+		for _, ev := range events {
+			chunks = append(chunks, ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(ev), &param)...)
+		}
+		if got := collectContent(chunks); got != "hello world" {
+			t.Fatalf("content = %q, want %q (must not duplicate). Chunks: %s", got, "hello world", string(bytes.Join(chunks, []byte("\n"))))
+		}
+	})
+
+	t.Run("deduplicates_unindexed_stream_against_indexed_and_unindexed_snapshot", func(t *testing.T) {
+		for _, snapStep := range []string{
+			`{"type":"model_output","content":[{"type":"text","text":"streamed text"}]}`,
+			`{"index":1,"type":"model_output","content":[{"type":"text","text":"streamed text"}]}`,
+		} {
+			var param any
+			events := []string{
+				`data: {"event_type":"step.start","step":{"type":"model_output"}}`,
+				`data: {"event_type":"step.delta","delta":{"type":"text","text":"streamed text"}}`,
+				`data: {"event_type":"step.stop"}`,
+				`data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","steps":[` + snapStep + `]}}`,
+			}
+			var chunks [][]byte
+			for _, ev := range events {
+				chunks = append(chunks, ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(ev), &param)...)
+			}
+			if got := collectContent(chunks); got != "streamed text" {
+				t.Fatalf("content = %q, want %q (snapStep=%s). Chunks: %s", got, "streamed text", snapStep, string(bytes.Join(chunks, []byte("\n"))))
+			}
+		}
+	})
+
+	t.Run("deduplicates_partial_snapshot_after_thought_step", func(t *testing.T) {
+		var param any
+		events := []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"thinking"}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+			`data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}`,
+			`data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"final answer"}}`,
+			`data: {"event_type":"step.stop","index":1}`,
+			`data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"final answer"}]}]}}`,
+		}
+		var chunks [][]byte
+		for _, ev := range events {
+			chunks = append(chunks, ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(ev), &param)...)
+		}
+		if got := collectContent(chunks); got != "final answer" {
+			t.Fatalf("content = %q, want %q (must not duplicate partial snapshot). Chunks: %s", got, "final answer", string(bytes.Join(chunks, []byte("\n"))))
+		}
+	})
+
+	t.Run("mixed_streamed_and_snapshot_only_model_output_steps", func(t *testing.T) {
+		var param any
+		events := []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"first "}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+			`data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","steps":[{"index":0,"type":"model_output","content":[{"type":"text","text":"first "}]},{"index":1,"type":"model_output","content":[{"type":"text","text":"second"}]}]}}`,
+		}
+		var chunks [][]byte
+		for _, ev := range events {
+			chunks = append(chunks, ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(ev), &param)...)
+		}
+		if got := collectContent(chunks); got != "first second" {
+			t.Fatalf("content = %q, want %q. Chunks: %s", got, "first second", string(bytes.Join(chunks, []byte("\n"))))
+		}
+	})
+}

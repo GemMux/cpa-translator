@@ -63,6 +63,13 @@ func ConvertInteractionsResponseToClaudeNonStream(_ context.Context, modelName s
 	if nested := root.Get("interaction"); nested.Exists() {
 		interaction = nested
 	}
+	status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		interaction.Get("status").String(),
+		root.Get("status").String(),
+	)))
+	if status == "failed" || status == "cancelled" || root.Get("error").Exists() || interaction.Get("error").Exists() {
+		return buildClaudeErrorPayload(root)
+	}
 	outDoc := ojson.NewDocString(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`)
 	_ = outDoc.Set("id", firstNonEmpty(interaction.Get("id").String(), root.Get("id").String(), fmt.Sprintf("msg_%d", time.Now().UnixNano())))
 	_ = outDoc.Set("model", firstNonEmpty(interaction.Get("model").String(), modelName))
@@ -112,8 +119,17 @@ func ConvertInteractionsResponseToClaudeNonStream(_ context.Context, modelName s
 				_ = blockDoc.Set("signature", stepSig)
 			}
 			args := firstExisting(step, "arguments", "args")
-			if args.Exists() && args.IsObject() {
-				_ = blockDoc.SetRaw("input", args.Raw)
+			if args.Exists() {
+				if args.IsObject() {
+					_ = blockDoc.SetRaw("input", args.Raw)
+				} else if args.Type == ojson.String {
+					trimmed := strings.TrimSpace(args.String())
+					if trimmed != "" && ojson.Valid(trimmed) {
+						if parsed := ojson.Parse(trimmed); parsed.IsObject() {
+							_ = blockDoc.SetRaw("input", parsed.Raw)
+						}
+					}
+				}
 			}
 			contentBlocks = append(contentBlocks, blockDoc.Bytes())
 		default:
@@ -561,6 +577,11 @@ func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) 
 
 func appendClaudeError(out [][]byte, root ojson.Result, st *interactionsToClaudeStreamState) [][]byte {
 	out = appendClaudeContentBlockStop(out, st)
+	st.Done = true
+	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", buildClaudeErrorPayload(root), 3))
+}
+
+func buildClaudeErrorPayload(root ojson.Result) []byte {
 	errNode := root.Get("error")
 	if !errNode.Exists() {
 		errNode = root.Get("interaction.error")
@@ -590,8 +611,7 @@ func appendClaudeError(out [][]byte, root ojson.Result, st *interactionsToClaude
 	payloadDoc := ojson.NewDocString(`{"type":"error","error":{"type":"","message":""}}`)
 	_ = payloadDoc.Set("error.type", errType)
 	_ = payloadDoc.Set("error.message", msg)
-	st.Done = true
-	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", payloadDoc.Bytes(), 3))
+	return payloadDoc.Bytes()
 }
 
 func resolveInteractionsClaudeErrorType(errNode ojson.Result) string {
