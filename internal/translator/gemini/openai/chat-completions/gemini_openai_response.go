@@ -188,27 +188,22 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	}
 
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
-		var indices []int
-		for idx, reason := range p.UpstreamFinishReason {
-			if reason != "" && !p.SawFinishReason[idx] && p.ActiveToolCall[idx] == nil && !p.HasIncompleteToolCall[idx] {
-				indices = append(indices, idx)
-			}
-		}
+		indices := readyPendingFinishCandidates(p)
 		if len(indices) == 0 {
 			return [][]byte{}
 		}
-		sort.Ints(indices)
+		var pendingUsage ojson.Result
+		if len(p.PendingUsageMetadata) > 0 {
+			pendingUsage = util.ParseGJSONBytesNoCopy(p.PendingUsageMetadata)
+		}
 		var doneChunks [][]byte
 		for _, idx := range indices {
 			p.SawFinishReason[idx] = true
 			finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(p.UpstreamFinishReason[idx], p.SawToolCall[idx])
-			var pendingUsage ojson.Result
-			if len(p.PendingUsageMetadata) > 0 {
-				pendingUsage = util.ParseGJSONBytesNoCopy(p.PendingUsageMetadata)
-			}
 			terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, idx, finishReason, nativeFinishReason, pendingUsage)
 			doneChunks = append(doneChunks, terminalDoc.Bytes())
 		}
+		p.PendingUsageMetadata = nil
 		return doneChunks
 	}
 
@@ -247,20 +242,23 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	// split terminal frames attach usage only to the final chunk.
 	usageResult := ojson.GetBytesNoCopy(rawJSON, "usageMetadata")
 	usageExists := usageResult.Exists()
-	if usageExists {
-		p.PendingUsageMetadata = nil
-	} else if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "cpaUsageMetadata"); pendingUsage.Exists() {
-		p.PendingUsageMetadata = append(p.PendingUsageMetadata[:0], pendingUsage.Raw...)
+	if !usageExists {
+		if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "cpaUsageMetadata"); pendingUsage.Exists() {
+			p.PendingUsageMetadata = append(p.PendingUsageMetadata[:0], pendingUsage.Raw...)
+		}
 	}
 
 	baseTemplate := baseDoc.Bytes()
 
 	var responseStrings [][]byte
+	emittedUsage := false
+	hasCandidates := false
 	candidates := ojson.GetBytesNoCopy(rawJSON, "candidates")
 
 	// Iterate over all candidates to support candidate_count > 1.
 	if candidates.IsArray() {
 		candidates.ForEach(func(_, candidate ojson.Result) bool {
+			hasCandidates = true
 			// Create a Doc from baseTemplate for the current candidate.
 			templateDoc := ojson.NewDoc(baseTemplate)
 
@@ -552,6 +550,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 					responseStrings = append(responseStrings, templateDoc.Bytes())
 				}
 				responseStrings = append(responseStrings, terminalDoc.Bytes())
+				emittedUsage = true
 				return true
 			}
 
@@ -565,28 +564,72 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 
 			if usageExists {
 				applyGeminiOpenAIUsageMetadataDoc(templateDoc, usageResult)
+				emittedUsage = true
 			}
 
 			responseStrings = append(responseStrings, templateDoc.Bytes())
 			return true // continue loop
 		})
-	} else {
-		// If there are no candidates (e.g., a pure usageMetadata chunk), return the usage chunk if present.
+	}
+	if !hasCandidates {
+		// If there are no candidates (e.g., an empty candidates array or a pure usageMetadata chunk),
+		// finalize any ready pending candidates or emit a standalone usage chunk if none finalized yet.
 		if usageExists && len(responseStrings) == 0 {
-			if upstreamFinishReason := p.UpstreamFinishReason[0]; upstreamFinishReason != "" && !p.SawFinishReason[0] && p.ActiveToolCall[0] == nil && !p.HasIncompleteToolCall[0] {
-				p.SawFinishReason[0] = true
-				finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(upstreamFinishReason, p.SawToolCall[0])
-				terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, 0, finishReason, nativeFinishReason, usageResult)
-				responseStrings = append(responseStrings, terminalDoc.Bytes())
-			} else if !p.SawFinishReason[0] {
+			if indices := readyPendingFinishCandidates(p); len(indices) > 0 {
+				for _, idx := range indices {
+					p.SawFinishReason[idx] = true
+					finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(p.UpstreamFinishReason[idx], p.SawToolCall[idx])
+					terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, idx, finishReason, nativeFinishReason, usageResult)
+					responseStrings = append(responseStrings, terminalDoc.Bytes())
+				}
+				emittedUsage = true
+			} else if !hasAnyFinalizedCandidate(p) {
 				chunkDoc := ojson.NewDoc(baseTemplate)
 				applyGeminiOpenAIUsageMetadataDoc(chunkDoc, usageResult)
 				responseStrings = append(responseStrings, chunkDoc.Bytes())
+				emittedUsage = true
 			}
 		}
 	}
 
+	if usageExists {
+		if !emittedUsage || hasDeferredFinishCandidates(p) {
+			p.PendingUsageMetadata = append(p.PendingUsageMetadata[:0], usageResult.Raw...)
+		} else {
+			p.PendingUsageMetadata = nil
+		}
+	}
+
 	return responseStrings
+}
+
+func readyPendingFinishCandidates(p *convertGeminiResponseToOpenAIChatParams) []int {
+	var indices []int
+	for idx, reason := range p.UpstreamFinishReason {
+		if reason != "" && !p.SawFinishReason[idx] && p.ActiveToolCall[idx] == nil && !p.HasIncompleteToolCall[idx] {
+			indices = append(indices, idx)
+		}
+	}
+	sort.Ints(indices)
+	return indices
+}
+
+func hasDeferredFinishCandidates(p *convertGeminiResponseToOpenAIChatParams) bool {
+	for idx, reason := range p.UpstreamFinishReason {
+		if reason != "" && !p.SawFinishReason[idx] {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyFinalizedCandidate(p *convertGeminiResponseToOpenAIChatParams) bool {
+	for _, saw := range p.SawFinishReason {
+		if saw {
+			return true
+		}
+	}
+	return false
 }
 
 func buildGeminiOpenAITerminalChunkDoc(p *convertGeminiResponseToOpenAIChatParams, candidateIndex int, finishReason, nativeFinishReason string, usageResult ojson.Result) *ojson.Doc {

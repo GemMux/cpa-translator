@@ -1247,6 +1247,256 @@ func TestConvertGeminiResponseToOpenAI_FunctionCallNullOrNonObjectArgsUsesEmptyO
 	})
 }
 
+func TestConvertGeminiResponseToOpenAI_TailUsageChunks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty candidates array tail chunk finalizes deferred single candidate with usage", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-flash","responseId":"resp_empty_tail_1"}`)
+		chunk2 := []byte(`{"candidates":[],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4,"thoughtsTokenCount":3,"totalTokenCount":19},"modelVersion":"gemini-2.5-flash","responseId":"resp_empty_tail_1"}`)
+		chunk3 := []byte(`{"candidates":[],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4,"thoughtsTokenCount":3,"totalTokenCount":19}}`)
+
+		out1 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+		if len(out1) != 1 {
+			t.Fatalf("chunk1 output count = %d, want 1; outputs=%q", len(out1), out1)
+		}
+		if fr := ojson.GetBytesNoCopy(out1[0], "choices.0.finish_reason"); fr.Type != ojson.Null {
+			t.Fatalf("chunk1 finish_reason = %s, want null; payload=%s", fr.Raw, out1[0])
+		}
+
+		out2 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk2, &param)
+		if len(out2) != 1 {
+			t.Fatalf("chunk2 output count = %d, want 1; outputs=%q", len(out2), out2)
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "choices.0.index").Int(); got != 0 {
+			t.Fatalf("chunk2 choice index = %d, want 0; payload=%s", got, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "choices.0.delta").Raw; got != "{}" {
+			t.Fatalf("chunk2 delta = %s, want {}; payload=%s", got, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "choices.0.finish_reason").String(); got != "stop" {
+			t.Fatalf("chunk2 finish_reason = %q, want stop; payload=%s", got, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "usage.prompt_tokens").Int(); got != 12 {
+			t.Fatalf("chunk2 usage.prompt_tokens = %d, want 12; payload=%s", got, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "usage.completion_tokens").Int(); got != 7 {
+			t.Fatalf("chunk2 usage.completion_tokens = %d, want 7; payload=%s", got, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "usage.total_tokens").Int(); got != 19 {
+			t.Fatalf("chunk2 usage.total_tokens = %d, want 19; payload=%s", got, out2[0])
+		}
+
+		// Duplicate tail usage chunk after finalization must not emit a duplicate standalone usage chunk.
+		if out3 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk3, &param); len(out3) != 0 {
+			t.Fatalf("duplicate tail usage after finalization emitted %d chunks, want 0; outputs=%q", len(out3), out3)
+		}
+		if done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param); len(done) != 0 {
+			t.Fatalf("DONE output count = %d, want 0; outputs=%q", len(done), done)
+		}
+	})
+
+	t.Run("empty candidates array emits standalone usage chunk when no candidate finalized", func(t *testing.T) {
+		var param any
+		chunk := []byte(`{"candidates":[],"usageMetadata":{"promptTokenCount":16,"candidatesTokenCount":5,"thoughtsTokenCount":4,"totalTokenCount":25},"modelVersion":"gemini-2.5-flash","responseId":"resp_empty_standalone"}`)
+
+		out := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("output count = %d, want 1; outputs=%q", len(out), out)
+		}
+		if fr := ojson.GetBytesNoCopy(out[0], "choices.0.finish_reason"); fr.Type != ojson.Null {
+			t.Fatalf("finish_reason = %s, want null; payload=%s", fr.Raw, out[0])
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "usage.prompt_tokens").Int(); got != 16 {
+			t.Fatalf("usage.prompt_tokens = %d, want 16; payload=%s", got, out[0])
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "usage.completion_tokens").Int(); got != 9 {
+			t.Fatalf("usage.completion_tokens = %d, want 9; payload=%s", got, out[0])
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "usage.total_tokens").Int(); got != 25 {
+			t.Fatalf("usage.total_tokens = %d, want 25; payload=%s", got, out[0])
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		tailChunk string
+	}{
+		{
+			name:      "empty candidates array",
+			tailChunk: `{"candidates":[],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":10,"totalTokenCount":30}}`,
+		},
+		{
+			name:      "omitted candidates",
+			tailChunk: `{"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":10,"totalTokenCount":30}}`,
+		},
+	} {
+		t.Run("multi-candidate deferred finish reasons finalized in sorted order on "+tc.name, func(t *testing.T) {
+			var param any
+			chunk1 := []byte(`{"candidates":[{"index":2,"content":{"role":"model","parts":[{"text":"c2"}]},"finishReason":"MAX_TOKENS"},{"index":0,"content":{"role":"model","parts":[{"text":"c0"}]},"finishReason":"STOP"},{"index":1,"content":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"lookup","args":{"q":"x"}}}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-flash","responseId":"resp_multi_deferred"}`)
+
+			_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+			outTail := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte(tc.tailChunk), &param)
+			if len(outTail) != 3 {
+				t.Fatalf("tail output count = %d, want 3; outputs=%q", len(outTail), outTail)
+			}
+
+			wantIndices := []int64{0, 1, 2}
+			wantReasons := []string{"stop", "tool_calls", "length"}
+			for i := range wantIndices {
+				if got := ojson.GetBytesNoCopy(outTail[i], "choices.0.index").Int(); got != wantIndices[i] {
+					t.Fatalf("outTail[%d] index = %d, want %d; payload=%s", i, got, wantIndices[i], outTail[i])
+				}
+				if got := ojson.GetBytesNoCopy(outTail[i], "choices.0.finish_reason").String(); got != wantReasons[i] {
+					t.Fatalf("outTail[%d] finish_reason = %q, want %q; payload=%s", i, got, wantReasons[i], outTail[i])
+				}
+				if got := ojson.GetBytesNoCopy(outTail[i], "choices.0.delta").Raw; got != "{}" {
+					t.Fatalf("outTail[%d] delta = %s, want {}; payload=%s", i, got, outTail[i])
+				}
+				if got := ojson.GetBytesNoCopy(outTail[i], "usage.total_tokens").Int(); got != 30 {
+					t.Fatalf("outTail[%d] usage.total_tokens = %d, want 30; payload=%s", i, got, outTail[i])
+				}
+			}
+
+			if done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param); len(done) != 0 {
+				t.Fatalf("DONE output count = %d, want 0; outputs=%q", len(done), done)
+			}
+		})
+
+		t.Run("candidate 0 finalized before candidate 1 finalized on "+tc.name, func(t *testing.T) {
+			var param any
+			chunk1 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"first"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"totalTokenCount":13},"modelVersion":"gemini-2.5-flash","responseId":"resp_c0_before_c1"}`)
+			chunk2 := []byte(`{"candidates":[{"index":1,"content":{"role":"model","parts":[{"text":"second"}]},"finishReason":"STOP"}]}`)
+
+			out1 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+			if len(out1) != 2 {
+				t.Fatalf("chunk1 output count = %d, want 2 (payload + terminal); outputs=%q", len(out1), out1)
+			}
+			out2 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk2, &param)
+			if len(out2) != 1 {
+				t.Fatalf("chunk2 output count = %d, want 1 (payload only); outputs=%q", len(out2), out2)
+			}
+
+			outTail := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte(tc.tailChunk), &param)
+			if len(outTail) != 1 {
+				t.Fatalf("tail output count = %d, want 1 (only candidate 1); outputs=%q", len(outTail), outTail)
+			}
+			if got := ojson.GetBytesNoCopy(outTail[0], "choices.0.index").Int(); got != 1 {
+				t.Fatalf("tail choice index = %d, want 1; payload=%s", got, outTail[0])
+			}
+			if got := ojson.GetBytesNoCopy(outTail[0], "choices.0.finish_reason").String(); got != "stop" {
+				t.Fatalf("tail finish_reason = %q, want stop; payload=%s", got, outTail[0])
+			}
+			if got := ojson.GetBytesNoCopy(outTail[0], "usage.total_tokens").Int(); got != 30 {
+				t.Fatalf("tail usage.total_tokens = %d, want 30; payload=%s", got, outTail[0])
+			}
+
+			if done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param); len(done) != 0 {
+				t.Fatalf("DONE output count = %d, want 0; outputs=%q", len(done), done)
+			}
+		})
+	}
+
+	t.Run("DONE fallback preserves usage from unemitted chunk and resists input buffer reuse", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"c0"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12},"modelVersion":"gemini-2.5-flash","responseId":"resp_done_preserved"}`)
+		chunk2 := []byte(`{"candidates":[{"index":1,"content":{"role":"model","parts":[{"text":"c1"}]},"finishReason":"STOP"}]}`)
+		// Duplicate terminal chunk for already-finalized candidate 0 carries updated usageMetadata
+		// and emits no outgoing chunks; usage must be preserved in PendingUsageMetadata for [DONE].
+		chunk3 := []byte(`{"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"totalTokenCount":17}}`)
+
+		_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+		_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk2, &param)
+		out3 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk3, &param)
+		if len(out3) != 0 {
+			t.Fatalf("chunk3 output count = %d, want 0; outputs=%q", len(out3), out3)
+		}
+
+		// Overwrite chunk3 buffer to verify PendingUsageMetadata copied the bytes safely.
+		for i := range chunk3 {
+			chunk3[i] = 'X'
+		}
+
+		done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param)
+		if len(done) != 1 {
+			t.Fatalf("DONE output count = %d, want 1; outputs=%q", len(done), done)
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "choices.0.index").Int(); got != 1 {
+			t.Fatalf("DONE choice index = %d, want 1; payload=%s", got, done[0])
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "choices.0.finish_reason").String(); got != "stop" {
+			t.Fatalf("DONE finish_reason = %q, want stop; payload=%s", got, done[0])
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "usage.total_tokens").Int(); got != 17 {
+			t.Fatalf("DONE usage.total_tokens = %d, want 17; payload=%s", got, done[0])
+		}
+		if extraDone := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param); len(extraDone) != 0 {
+			t.Fatalf("repeated DONE emitted %d chunks, want 0; outputs=%q", len(extraDone), extraDone)
+		}
+	})
+
+	t.Run("DONE fallback preserves usage when another candidate finalized earlier on usage chunk", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"c0"}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-flash","responseId":"resp_deferred_c0"}`)
+		chunk2 := []byte(`{"candidates":[{"index":1,"content":{"role":"model","parts":[{"text":"c1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":6,"totalTokenCount":21}}`)
+
+		_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+		out2 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk2, &param)
+		if len(out2) != 2 {
+			t.Fatalf("chunk2 output count = %d, want 2 (c1 payload + terminal); outputs=%q", len(out2), out2)
+		}
+		for i := range chunk2 {
+			chunk2[i] = 'Z'
+		}
+
+		done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param)
+		if len(done) != 1 {
+			t.Fatalf("DONE output count = %d, want 1 (deferred c0); outputs=%q", len(done), done)
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "choices.0.index").Int(); got != 0 {
+			t.Fatalf("DONE choice index = %d, want 0; payload=%s", got, done[0])
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "choices.0.finish_reason").String(); got != "stop" {
+			t.Fatalf("DONE finish_reason = %q, want stop; payload=%s", got, done[0])
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "usage.total_tokens").Int(); got != 21 {
+			t.Fatalf("DONE usage.total_tokens = %d, want 21; payload=%s", got, done[0])
+		}
+	})
+
+	t.Run("active streaming tool call does not emit premature finish_reason on empty-candidates tail usage", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"A"}],"willContinue":true}}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-flash","responseId":"resp_active_tc"}`)
+		chunk2 := []byte(`{"candidates":[],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}}`)
+		chunk3 := []byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"willContinue":false}}]}}]}`)
+
+		_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk1, &param)
+		out2 := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk2, &param)
+		if len(out2) != 1 {
+			t.Fatalf("chunk2 output count = %d, want 1 (standalone usage without finish_reason); outputs=%q", len(out2), out2)
+		}
+		if fr := ojson.GetBytesNoCopy(out2[0], "choices.0.finish_reason"); fr.Type != ojson.Null {
+			t.Fatalf("chunk2 finish_reason = %s, want null while tool call is active; payload=%s", fr.Raw, out2[0])
+		}
+		if got := ojson.GetBytesNoCopy(out2[0], "usage.total_tokens").Int(); got != 11 {
+			t.Fatalf("chunk2 usage.total_tokens = %d, want 11; payload=%s", got, out2[0])
+		}
+
+		// Complete tool call, then [DONE] should finalize with preserved usage.
+		_ = ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, chunk3, &param)
+		done := ConvertGeminiResponseToOpenAI(ctx, "gemini-2.5-flash", nil, nil, []byte("[DONE]"), &param)
+		if len(done) != 1 {
+			t.Fatalf("DONE output count = %d, want 1; outputs=%q", len(done), done)
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "choices.0.finish_reason").String(); got != "tool_calls" {
+			t.Fatalf("DONE finish_reason = %q, want tool_calls; payload=%s", got, done[0])
+		}
+		if got := ojson.GetBytesNoCopy(done[0], "usage.total_tokens").Int(); got != 11 {
+			t.Fatalf("DONE usage.total_tokens = %d, want 11; payload=%s", got, done[0])
+		}
+	})
+}
+
 func BenchmarkConvertGeminiResponseToOpenAI_TextDelta(b *testing.B) {
 	request := []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"` + strings.Repeat("x", 1024*1024) + `"}]}`)
 	delta := []byte(`{"candidates":[{"content":{"parts":[{"text":"token "}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_bench"}`)
