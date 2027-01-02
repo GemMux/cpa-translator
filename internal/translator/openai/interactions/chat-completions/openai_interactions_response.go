@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,6 +68,10 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 	if nested := root.Get("interaction"); nested.Exists() {
 		interaction = nested
 	}
+	status := strings.ToLower(strings.TrimSpace(firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())))
+	if status == "failed" || status == "cancelled" || interactionsErrorNode(root).Exists() {
+		return interactionsFailedToOpenAIChatPayload(root)
+	}
 	outDoc := ojson.NewDocString(`{"id":"","object":"chat.completion","created":0,"model":"","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`)
 	_ = outDoc.Set("id", firstNonEmpty(interaction.Get("id").String(), root.Get("id").String(), fmt.Sprintf("chatcmpl_%d", time.Now().UnixNano())))
 	_ = outDoc.Set("created", time.Now().Unix())
@@ -126,7 +131,6 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 		}
 		_ = outDoc.Set("choices.0.finish_reason", "tool_calls")
 	}
-	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
 	interactionFinishReason := firstNonEmpty(interaction.Get("finish_reason").String(), root.Get("finish_reason").String())
 	if interactionFinishReason == "content_filter" {
 		_ = outDoc.Set("choices.0.finish_reason", "content_filter")
@@ -169,8 +173,23 @@ func convertInteractionsEventToOpenAIChat(modelName string, rawJSON []byte, st *
 		if envID := firstNonEmpty(interaction.Get("environment_id").String(), root.Get("environment_id").String(), interaction.Get("environment.id").String(), root.Get("environment.id").String()); envID != "" {
 			st.EnvironmentID = strings.Clone(envID)
 		}
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			interaction.Get("status").String(),
+			root.Get("status").String(),
+		)))
+		if status == "failed" || status == "cancelled" {
+			if st.Completed {
+				return nil
+			}
+			st.Completed = true
+			return interactionsFailedToOpenAIChat(root)
+		}
 		return appendOpenAIChatCompleted(nil, root, st)
 	case "response.failed", "interaction.failed":
+		if st.Completed {
+			return nil
+		}
+		st.Completed = true
 		return interactionsFailedToOpenAIChat(root)
 	case "done":
 		return nil
@@ -451,17 +470,47 @@ func appendOpenAIChatCompleted(out [][]byte, root ojson.Result, st *interactions
 	return append(out, chunkDoc.Bytes())
 }
 
-func interactionsFailedToOpenAIChat(root ojson.Result) [][]byte {
-	errNode := root.Get("error")
-	if !errNode.Exists() {
-		errNode = root.Get("interaction.error")
+func interactionsErrorNode(root ojson.Result) ojson.Result {
+	for _, path := range []string{"error", "interaction.error", "interaction.errors.0", "errors.0"} {
+		node := root.Get(path)
+		if !node.Exists() || node.Type == ojson.Null {
+			continue
+		}
+		if node.IsObject() && len(node.Map()) == 0 {
+			continue
+		}
+		if node.Type == ojson.String && strings.TrimSpace(node.String()) == "" {
+			continue
+		}
+		return node
 	}
-	msg := errNode.Get("message").String()
+	return ojson.Result{}
+}
+
+func interactionsFailedToOpenAIChatPayload(root ojson.Result) []byte {
+	errNode := interactionsErrorNode(root)
+	var msg string
+	if errNode.Type == ojson.String {
+		msg = strings.TrimSpace(errNode.String())
+	} else {
+		msg = strings.TrimSpace(errNode.Get("message").String())
+	}
 	if msg == "" {
-		msg = "upstream error occurred"
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			root.Get("interaction.status").String(),
+			root.Get("status").String(),
+		)))
+		switch status {
+		case "cancelled":
+			msg = "interaction cancelled"
+		case "failed":
+			msg = "interaction failed"
+		default:
+			msg = "upstream error occurred"
+		}
 	}
-	code := errNode.Get("code").String()
-	errType := errNode.Get("type").String()
+	code := strings.TrimSpace(errNode.Get("code").String())
+	errType := strings.TrimSpace(errNode.Get("type").String())
 	if errType == "" {
 		errType = "server_error"
 	}
@@ -474,7 +523,11 @@ func interactionsFailedToOpenAIChat(root ojson.Result) [][]byte {
 	} else {
 		_ = errorDoc.Delete("error.code")
 	}
-	return [][]byte{errorDoc.Bytes()}
+	return errorDoc.Bytes()
+}
+
+func interactionsFailedToOpenAIChat(root ojson.Result) [][]byte {
+	return [][]byte{interactionsFailedToOpenAIChatPayload(root)}
 }
 
 func openAIChatBaseChunkDoc(st *interactionsToOpenAIChatStreamState) *ojson.Doc {
@@ -582,6 +635,14 @@ func appendOpenAIChatCompletedSteps(out [][]byte, root ojson.Result, st *interac
 				}
 			}
 		}
+		var streamedTextSteps []int
+		for stepIdx, buf := range st.TextByStepIndex {
+			if buf != nil && buf.Len() > 0 {
+				streamedTextSteps = append(streamedTextSteps, stepIdx)
+			}
+		}
+		sort.Ints(streamedTextSteps)
+		matchedStreamedText := make(map[int]bool, len(streamedTextSteps))
 		toolOrdinal := 0
 		for currentSnapIdx, step := range stepArr {
 			switch step.Get("type").String() {
@@ -592,6 +653,52 @@ func appendOpenAIChatCompletedSteps(out [][]byte, root ojson.Result, st *interac
 					snapshotPendingSig = streamedTrailingSig
 					streamedTrailingSig = ""
 					boundThoughtSnapIdx = -1
+				}
+			case "model_output":
+				var texts []string
+				for _, text := range interactionsContentTextsForOpenAIChat(step.Get("content")) {
+					if text != "" {
+						texts = append(texts, text)
+					}
+				}
+				if len(texts) == 0 {
+					break
+				}
+				stepIdx := currentSnapIdx
+				hasExplicitIdx := false
+				if idxNode := step.Get("index"); idxNode.Exists() {
+					stepIdx = int(idxNode.Int())
+					hasExplicitIdx = true
+				}
+				alreadyStreamed := false
+				if buf := st.TextByStepIndex[stepIdx]; buf != nil && buf.Len() > 0 && !matchedStreamedText[stepIdx] {
+					matchedStreamedText[stepIdx] = true
+					alreadyStreamed = true
+				} else if len(streamedTextSteps) > 0 {
+					fullText := strings.Join(texts, "")
+					for _, sIdx := range streamedTextSteps {
+						if matchedStreamedText[sIdx] {
+							continue
+						}
+						if hasExplicitIdx && st.StepHasExplicitIndex[sIdx] {
+							continue
+						}
+						if st.TextByStepIndex[sIdx].String() == fullText {
+							matchedStreamedText[sIdx] = true
+							alreadyStreamed = true
+							break
+						}
+					}
+				}
+				if alreadyStreamed {
+					break
+				}
+				if st.TextByStepIndex[stepIdx] == nil {
+					st.TextByStepIndex[stepIdx] = &strings.Builder{}
+				}
+				for _, text := range texts {
+					st.TextByStepIndex[stepIdx].WriteString(text)
+					out = append(out, openAIChatDeltaChunk(st, "content", text))
 				}
 			case "function_call":
 				ownSig := interactionsStepGeminiSignature(step)
