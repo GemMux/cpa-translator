@@ -7,6 +7,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gemmux/cpa-translator/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // ApplyOpenAIModalitiesToGeminiDoc maps OpenAI-style modalities (e.g. ["text", "image"])
@@ -88,19 +89,28 @@ func applyOpenAIImageFieldsToGeminiDoc(outDoc *ojson.Doc, targetPath string, obj
 	}
 
 	if optsObj := firstObjectField(obj, "image_output_options", "imageOutputOptions"); optsObj.Exists() {
+		optsPath := targetPath + ".imageOutputOptions"
 		optsObj.ForEach(func(k, v ojson.Result) bool {
 			key := strings.TrimSpace(k.String())
 			if key == "" {
 				return true
 			}
 			camel := snakeToCamel(key)
-			if camel == "mimeType" && v.Type == ojson.String {
-				if mt := normalizeGeminiImageOutputMIMEType(v.String()); mt != "" {
-					_ = outDoc.Set(targetPath+".imageOutputOptions.mimeType", mt)
+			if camel == "" {
+				return true
+			}
+			if camel == "mimeType" {
+				if v.Type == ojson.String {
+					if mt := normalizeGeminiImageOutputMIMEType(v.String()); mt != "" {
+						_ = outDoc.Set(optsPath+".mimeType", mt)
+					}
 				}
 				return true
 			}
-			_ = outDoc.SetRaw(targetPath+".imageOutputOptions."+camel, v.Raw)
+			if !outDoc.Get(optsPath).IsObject() {
+				_ = outDoc.SetRaw(optsPath, "{}")
+			}
+			_ = outDoc.SetRaw(optsPath+"."+util.EscapeOJSONSetObjectKey(camel), v.Raw)
 			return true
 		})
 	}
@@ -132,9 +142,21 @@ func applyOpenAIImageFieldsToGeminiDoc(outDoc *ojson.Doc, targetPath string, obj
 			return true
 		}
 		camel := snakeToCamel(key)
-		if camel != "" {
-			_ = outDoc.SetRaw(targetPath+"."+camel, v.Raw)
+		if camel == "" {
+			return true
 		}
+		switch camel {
+		case "aspectRatio", "imageSize", "resolution", "size", "width", "height",
+			"background", "task",
+			"imageOutputOptions",
+			"outputMimeType", "mimeType", "outputFormat",
+			"outputCompression", "compressionQuality":
+			return true
+		}
+		if !outDoc.Get(targetPath).IsObject() {
+			_ = outDoc.SetRaw(targetPath, "{}")
+		}
+		_ = outDoc.SetRaw(targetPath+"."+util.EscapeOJSONSetObjectKey(camel), v.Raw)
 		return true
 	})
 }

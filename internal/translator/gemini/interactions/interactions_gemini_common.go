@@ -313,7 +313,7 @@ func normalizeGeminiResponseFormatForInteractionsDoc(outDoc *ojson.Doc, genCfg o
 					if k == "" || k == "type" {
 						return true
 					}
-					_ = entryDoc.SetRaw(k, value.Raw)
+					_ = entryDoc.SetRaw(util.EscapeOJSONSetObjectKey(k), value.Raw)
 					return true
 				})
 			}

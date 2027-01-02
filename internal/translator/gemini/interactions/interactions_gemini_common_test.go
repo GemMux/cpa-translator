@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 func TestConvertGeminiRequestToInteractionsFunctionCall(t *testing.T) {
@@ -833,4 +834,47 @@ func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing(t *testing.T) {
 				steps[4].Get("id").String(), steps[5].Get("call_id").String(), string(out))
 		}
 	})
+}
+
+func TestNormalizeGeminiResponseFormatForInteractionsDoc_ImageConfigEscaping(t *testing.T) {
+	outDoc := ojson.NewDocString(`{}`)
+	genCfg := ojson.Parse(`{
+		"responseModalities": ["IMAGE"],
+		"imageConfig": {
+			"aspectRatio": "16:9",
+			":type": "text",
+			"a.100": "literal",
+			"100": "num_val",
+			"16777216": "huge_val",
+			"-1": "neg_one"
+		}
+	}`)
+
+	normalizeGeminiResponseFormatForInteractionsDoc(outDoc, genCfg)
+
+	parsed := ojson.Parse(outDoc.String())
+	rf := parsed.Get("response_format")
+	if !rf.IsObject() {
+		t.Fatalf("response_format is not an object (type=%v): %s", rf.Type, outDoc.String())
+	}
+	if got := rf.Get("type").String(); got != "image" {
+		t.Fatalf("response_format.type = %q, want image; out=%s", got, outDoc.String())
+	}
+	if got := rf.Get("aspect_ratio").String(); got != "16:9" {
+		t.Fatalf("response_format.aspect_ratio = %q, want 16:9; out=%s", got, outDoc.String())
+	}
+	if rf.Get("a").Exists() {
+		t.Fatalf("dotted key a.100 unexpectedly created nested container 'a'; out=%s", outDoc.String())
+	}
+	for key, want := range map[string]string{
+		":type":    "text",
+		"a.100":    "literal",
+		"100":      "num_val",
+		"16777216": "huge_val",
+		"-1":       "neg_one",
+	} {
+		if got := rf.Get(util.EscapeOJSONSetPathKey(key)).String(); got != want {
+			t.Fatalf("response_format[%q] = %q, want %q; out=%s", key, got, want, outDoc.String())
+		}
+	}
 }
